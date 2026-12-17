@@ -56,14 +56,18 @@ python -m arle --db /path/outside/repo/arle.sqlite serve-http \
 | HTTP | 稳定错误码（主） | 场景 |
 |---|---|---|
 | 200 | — | 成功；预算耗尽/provider 失败仍是 200，写在 package 的 `execution.stop_reason` 中（同 CLI research） |
-| 400 | core 的稳定码 | `invalid_query`、`invalid_limit`、`invalid_k`、`invalid_work_id`、`invalid_section`、`invalid_verification_request`、`invalid_question`、`invalid_max_papers`、`invalid_max_calls`、`invalid_max_tokens`、`invalid_max_seconds`、`invalid_timeout` |
-| 400 | `invalid_json`、`invalid_request`、`invalid_content_length`、`incomplete_body` | JSON 语法/UTF-8/重复 key/非法常量失败；顶层不是 JSON object；未知字段；不支持的 query string |
+| 400 | core 的稳定客户端校验码（白名单） | `invalid_query`、`invalid_limit`、`invalid_k`、`invalid_work_id`、`invalid_section`、`invalid_verification_request`、`invalid_question`、`invalid_max_papers`、`invalid_max_calls`、`invalid_max_tokens`、`invalid_max_seconds`、`invalid_timeout`、`invalid_request` |
+| 400 | `invalid_json`、`invalid_request`、`invalid_content_length`、`incomplete_body` | JSON 语法/UTF-8/重复 key/非法常量失败；顶层不是 JSON object；未知字段；不支持的 query string / absolute-form；非法 Content-Length |
+| 403 | `invalid_host` | loopback 绑定时缺/重复 Host，Host 不是 localhost 或 loopback IP literal，或端口不等于实际监听端口 |
 | 404 | `not_found` | 未知路由、非法的 run 路径段（编码斜杠/反斜杠/NUL、`..` 等） |
 | 404 | `research_run_not_found`、`work_not_found` | run_id 不存在；verify request 引用不存在的 Work |
 | 405 | `method_not_allowed` | 路由存在但方法不对，响应带 `Allow` 头 |
 | 411 | `length_required` | POST 没有 `Content-Length` |
 | 413 | `payload_too_large` | JSON 请求体超过 1,048,576 字节（含恰为 1 MiB 合法） |
-| 500 | `database_error`、`internal_error` | SQLite 错误；未预期异常。仍为 T06 envelope，不暴露堆栈 |
+| 415 | `unsupported_media_type` | POST 的 Content-Type 不是恰好一个 `application/json`（允许 charset 等参数） |
+| 500 | `database_error`、`migration_error`、`research_run_corrupt`、`internal_error` 等 | 核心抛出的服务端 ArleError（保留原 code）、SQLite 错误或未预期异常。仍为 T06 envelope，不暴露堆栈 |
+
+只有上表白名单里的核心客户端校验码映射为 400；核心抛出的 `database_error`、`research_run_corrupt`、`migration_error` 或其它未知 ArleError 一律映射 500（保留 code/message），不会伪装成 HTTP 400。
 
 `GET /openapi.json` 自身被错误调用（如 query string、错误方法）同样返回上述 T06 error envelope；
 只有它成功时的 200 是原始 OpenAPI 文档。
@@ -72,9 +76,26 @@ python -m arle --db /path/outside/repo/arle.sqlite serve-http \
 
 所有 POST 请求体必须是一个 JSON object，**只能**含该端点列出的字段；任何未知字段都返回
 400 `invalid_request`。请求不能携带 `db`、`path`、`input`、`file`、`provider`、`model`、
-`external` 等路径/provider/执行选择。服务只接受 JSON body，任何 query string 都返回
+`external` 等路径/provider/执行选择。所有 POST 必须带恰好一个 `Content-Type: application/json`
+（可有 charset 等参数，media type 大小写不敏感）；缺失、`text/plain`、表单类型、`+json` 子类型或
+重复 Content-Type 都返回 415 `unsupported_media_type`。服务只接受 JSON body，任何 query string
+（包括空 `?`）、fragment、absolute-form request-target 和 `//` protocol-relative target 都返回
 400 `invalid_request`（不存在的“路径参数”不会被解释）。所有数字必须是 JSON 中对应的
 number/integer，`true/false` 不接受为整数。
+
+### 安全边界（Host 与 Content-Type）
+
+- **DNS rebinding 防线**：loopback 绑定（默认）下，每个请求必须恰有一个 `Host`，其 hostname 必须是
+  `localhost` 或 loopback IP literal（如 `127.0.0.1`、`[::1]`），且端口必须等于实际监听端口
+  （仅实际端口为 80 时可省略端口）。任意域名（`evil.example:9999`）、错误端口、缺失/重复 Host
+  都返回 403 `invalid_host`。浏览器即使通过 DNS rebinding 连到 loopback，也不能以攻击者域名作为
+  Host 读取响应。`--allow-non-loopback` 的显式 opt-in 禁用该 loopback authority 限制（该模式本身
+  没有鉴权/TLS，不是安全边界）。
+- **simple/no-cors CSRF 防线**：强制 `application/json` 后，跨源浏览器 fetch 必须经过 CORS 预检，
+  而本服务不返回任何 CORS 允许头（也没有凭证）；`text/plain`、`application/x-www-form-urlencoded`
+  等 simple POST 在解析 body/执行任何写库、verify 或 research 前即 415 拒绝。
+- 请求行只接受 origin-form path（以单个 `/` 开头）。absolute-form（`http://host/path`）与
+  `//host/path` 会返回 400，避免被当作代理请求或与 authority 解析产生歧义。
 
 ### POST /search-papers
 
@@ -166,12 +187,18 @@ body 选择 provider 或模型。package 的 run_id 随后可用于 `GET /runs/{
 
 - `x-arle-api-version: "v1"`
 - `x-arle-default-host: "127.0.0.1"`
+- `x-arle-required-post-content-type: "application/json"`
+- `x-arle-loopback-host-names: ["localhost", "127.0.0.0/8", "::1"]`
 - `x-arle-max-body-bytes: 1048576`
 - `x-arle-synchronous-research: true`
 
 `paths` 恰好是上表六个 route，所有组件 `$ref` 可解析。文档声明请求/成功 data 的 schema、
-`additionalProperties: false` 与默认值；复杂 T18 package/T15 result 在 OpenAPI 中固定顶层必需字段
-和基元类型，逐字段语义仍以各自票的契约为准。
+`additionalProperties: false` 与默认值；POST response 声明 400/403/405/411/413/415/500
+（verify-claim 另有 404），GET 声明 403 等实际状态。`CheckRecord.evidence_id` 必填但为
+`["string", "null"]`：T15 claim 级检查（numeric/scope）正常返回 null，不能把它写成必填 string。
+测试用真实 `/verify-claim` 响应对 `OPENAPI_DOCUMENT` 做递归 schema 校验（含该 null 的 claim 级
+check）；复杂 T18 package/T15 result 在 OpenAPI 中固定顶层必需字段和基元类型，逐字段语义仍以各自
+票的契约为准。
 
 ## 4. 请求体、连接与线程边界
 
@@ -179,9 +206,11 @@ body 选择 provider 或模型。package 的 run_id 随后可用于 `GET /runs/{
   413 `payload_too_large` T06 error envelope，并关闭该连接；恰好 1 MiB 的合法 JSON 可成功。
   为避免 Windows 在客户端尚未读完响应时重置连接，服务器在关闭前最多丢弃 16 MiB 未读 body
   以便普通客户端能读到 413；这不改变 1 MiB 的 JSON 接受上限。
-- 缺少 `Content-Length` → 411；非数字/负数字节数 → 400 `invalid_content_length`；
-  `Transfer-Encoding` 非 identity → 400 `invalid_request`；短于声明 → 400 `incomplete_body`。
-  JSON 必须是 UTF-8（允许 BOM）、恰为 object、无重复 key、无 NaN/Infinity。
+- 缺少 `Content-Length` → 411；非 ASCII 十进制（如 `abc`、`-1`、`+5`、`²`）、超过 20 位数字、
+  多余/逗号合并的 Content-Length → 400 `invalid_content_length`（所有 int 转换都受保护，不会抛
+  ValueError 后无 envelope 地断连）；`Transfer-Encoding` 非 identity → 400 `invalid_request`；
+  短于声明 → 400 `incomplete_body`。JSON 必须是 UTF-8（允许 BOM）、恰为 object、无重复 key、
+  无 NaN/Infinity。
 - 每个请求通过 T06 `use_database` 在新线程中打开自己的 SQLite connection，并在请求结束时关闭
   （`ThreadingHTTPServer` 不跨线程共享 connection）。`create_server` 启动前按 T06 解析 `--db` 路径并应用
   待执行 migration。写端点（verify-claim、research）用服务器内的一把进程内锁串行化，读端点各自
@@ -210,9 +239,18 @@ git diff --check
 - 四个 POST 成功路径和 `GET /runs/{id}`；成功 envelope 键、`schema_version` 与 CLI
   search-papers / search-passages / verify-claim / get-research-run 的直接逐对象相等，以及
   `/research` 与 T18 package 顶层顺序/预算字段一致；
-- `GET /openapi.json` 的固定值、六个 path、refs 可解析、默认 host/上限扩展和重复请求逐字节一致；
-- 400（坏 JSON、非 object、重复 key、NaN、所有核心校验码）、404（未知路由/run）
-  405 + Allow、411/413 边界（恰好 1 MiB 成功、1 MiB+1 与更大的 2/4 MiB 得到 413）、500 envelope；
+- 用真实 `/verify-claim`（含 `evidence_id: null` 的 claim 级 check）等 5 个成功响应和 400 error
+  对 `OPENAPI_DOCUMENT` 做递归 schema 校验；CheckRecord.evidence_id 必填且 nullable；
+- `GET /openapi.json` 的固定值、六个 path、refs 可解析、默认 host/上限扩展、完整状态码集合和
+  重复请求逐字节一致；
+- 400（坏 JSON、非 object、重复 key、NaN、所有核心校验码）、403 `invalid_host`、
+  404（未知路由/run）、405 + Allow、411/413 边界（恰好 1 MiB 成功、1 MiB+1 与更大的 2/4 MiB
+  得到 413）、415 Content-Type、非法/超长 Content-Length（非 ASCII digits、5000 位、重复/逗号）、
+  500 envelope；核心抛出的 `database_error`（真实 INSERT trigger）与 `research_run_corrupt`
+  （真实 corrupt artifact）映射 500 而非 400；未知 core ArleError 也映射 500；
+- loopback Host authority allowlist（`localhost`、127/8、`[::1]` + 实际端口；缺/重复/wrong port/
+  `evil.example` 拒绝）；POST 强制 `application/json`（文本、表单、子类型、缺失/重复拒绝）；
+  absolute-form、`//` target、空 `?` 拒绝；
 - 无路径越权（`..`、编码斜杠/反斜杠、NUL、绝对路径形式）；请求体拒绝 `db/path/input/file/
   provider/model/external`；query string 不被当作参数；
 - 非 loopback host 默认拒绝；CLI 参数发现与默认值；并发读、并发写两请求都成功且各自 run 持久化；
@@ -239,8 +277,11 @@ curl -s http://127.0.0.1:8765/runs/<RUN_ID>
 
 - 同步 research 会阻塞请求线程；没有异步 job、取消、断点恢复、队列表或 streaming；客户端断连不会
   取消已在进行的预算内 pipeline。
-- 没有鉴权、TLS、CORS、限流或公网硬化；默认依赖 loopback。`--allow-non-loopback` 只是显式选择，
-  不是安全边界。没有做多进程/多服务器并发测试，写锁只覆盖单进程内的 HTTP 请求。
+- 没有鉴权、TLS、CORS、限流或公网硬化；默认依赖 loopback。loopback 绑定下强制 loopback Host
+  authority 与实际端口、POST JSON Content-Type，以缓解 DNS rebinding 与 simple/no-cors CSRF；
+  `--allow-non-loopback` 是显式选择，会跳过 loopback Host allowlist，且不是安全边界。Host 校验
+  只保护 loopback 模式，不能防同机恶意进程。没有做多进程/多服务器并发测试，写锁只覆盖单进程内
+  的 HTTP 请求。
 - HTTP API 只暴露离线 fake extractor/verifier 且 external 固定 false；没有真实模型/网络 live smoke
   （not_run）。T15 的 offline fake verifier 对语义证据总拒答（insufficient），这是保守基线，不是质量判断。
 - OpenAPI 固定了路径、请求字段、错误 envelope 和顶层 data 结构；T14/T15/T18 的复杂嵌套对象的逐
