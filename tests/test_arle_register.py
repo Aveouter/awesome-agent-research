@@ -727,6 +727,44 @@ class RegisterSafetyTests(RegisterTestCase):
         self.assertEqual(again["changed_files"], [])
         self.assertEqual(again["already_registered"][0]["paper_id"], "RA-011")
 
+    def test_exception_while_writing_a_temp_file_leaves_no_residue(self):
+        from unittest import mock
+
+        from arle import registration
+        from arle.errors import ArleError
+
+        self.write_default_candidate()
+        dry = self.invoke_ok(*self.register_args())["data"]
+        before = _tree_snapshot(self.repo)
+        real_write_bytes = Path.write_bytes
+        state = {"failed": False}
+
+        def flaky_write_bytes(path_obj, data):
+            name = path_obj.name
+            if (
+                not state["failed"]
+                and name.startswith("papers.md.arle-register-")
+                and name.endswith(".tmp")
+            ):
+                state["failed"] = True
+                raise OSError("injected temp write failure")
+            return real_write_bytes(path_obj, data)
+
+        with mock.patch.object(Path, "write_bytes", new=flaky_write_bytes):
+            with self.assertRaises(ArleError) as caught:
+                registration.run_registration(
+                    self.repo,
+                    self.candidate,
+                    "MA",
+                    apply=True,
+                    expected_revision=dry["revision"],
+                )
+
+        self.assertTrue(state["failed"])
+        self.assertEqual(caught.exception.code, "apply_failed")
+        self.assertEqual(_tree_snapshot(self.repo), before)
+        self.assertEqual(list(self.repo.rglob("*.tmp")), [])
+
     def test_real_checkout_dry_run_does_not_change_the_30_papers(self):
         before = _paper_snapshot(ROOT)
         self.assertEqual(len(_tracker_rows(ROOT)), 30)

@@ -1077,8 +1077,8 @@ def apply_proposal(
                 parent.mkdir(parents=True)
                 created_dirs.append(parent)
             temp = target.with_name(target.name + ".arle-register-" + uuid.uuid4().hex + ".tmp")
-            temp.write_bytes(text.encode("utf-8"))
             temp_paths[relative] = temp
+            temp.write_bytes(text.encode("utf-8"))
         if repository_revision(repo_path) != expected_revision:
             raise ArleError(
                 "revision_mismatch",
