@@ -31,9 +31,15 @@ papers.md 是阅读状态唯一权威来源；笔记 Status 是校验镜像，RE
 | TO_READ | 已正式收录，尚未人工阅读 | SKIMMED、DEEP_READ、ARCHIVED |
 | SKIMMED | 已速读，理解主要问题和贡献 | DEEP_READ、ARCHIVED |
 | DEEP_READ | 已精读，形成可回顾的结构化笔记 | ARCHIVED |
-| ARCHIVED | 暂缓或不再优先阅读，保留记录 | TO_READ、SKIMMED、DEEP_READ |
+| ARCHIVED | 暂缓或不再优先阅读，保留记录 | 仅 Previous reading status（TO_READ、SKIMMED、DEEP_READ） |
 
-归档/恢复需理由，迁移记录保留日期、旧值与原进度。恢复可回到已确认进度，重读不回退 DEEP_READ。重读补充原笔记的 Reading History，不建新 ID。
+归档/恢复需理由，迁移记录保留日期、旧值与原进度。归档时在主笔记 Metadata 写入 `- Previous reading status：<原状态>`（只接受 TO_READ、SKIMMED、DEEP_READ），恢复只能等于该值；要推进到其它状态，先恢复到原状态，再做正常 transition。归档不能绕过单向进度限制（例如 DEEP_READ 不能经 ARCHIVED 恢复到 TO_READ 或 SKIMMED），重读不回退 DEEP_READ。恢复成功后移除 Previous reading status；反复归档以每次归档前的已确认状态为准。
+
+恢复时 Previous reading status 缺失、为空或是 legacy 状态（DROPPED / REPRODUCING / REPRODUCED）不做猜测：transition 返回 1，提示人工确认原进度并迁移后再试，文件和 Reading History 均不改写。校验只对这类旧归档记录给兼容警告，不静默补值或改写证据等级。
+
+`workflow.py status` 在既有状态计数之外输出 `Archived: <数量>` 与 `Archived previous reading status: <旧状态分布>`（例如 `DEEP_READ=1, SKIMMED=1`；无归档时 `none`，缺失或无法解析记 `missing`）。归档数量不等于未读数量。
+
+重读补充原笔记的 Reading History，不建新 ID。transition 把日期、旧值和理由追加到已有 Reading History 章节内、下一条 H2 之前，不越章节、不重建标题；编号或措辞略有不同的 History 标题（如 `## Reading History`）也复用，缺失时才创建一次 `## 6. Reading History (Optional)`。旧记录与其它章节保持原位。
 
 Evidence 独立描述材料核验范围：abstract-only（摘要/元数据）、skimmed（全文关键章节/图表）、full-paper（正文与关键附录，主要数字可定位）。DEEP_READ / skimmed 可以共存：人的完成进度和记录的核验范围不同，不能自动升级 Evidence。
 
@@ -49,6 +55,7 @@ python3 .agents/skills/run-agent-paper-workflow/scripts/workflow.py transition M
 - DROPPED → ARCHIVED：用户确认后同步总表和笔记，追加日期、旧值与理由。
 - REPRODUCING / REPRODUCED：实验进度保留在历史记录或独立实验页；人工状态依据用户确认选择，未知则保留旧值并提示，不猜测 DEEP_READ。
 - reproduced Evidence：保留复现证据引用，核对材料范围后明确改为 full-paper 等，不静默转换。
+- 人工迁移归档记录时，必须同时写入用户确认的 `Previous reading status`；缺失或 legacy 值的归档记录可保留并校验，但恢复会被拒绝并提示人工迁移，不能凭历史文本猜测。
 
 2026-12-17 新增两个方向后共 30 篇：2026-09 的 13 篇无需旧状态转换；MA-001 至 MA-004 的 DEEP_READ 与 skimmed Evidence 保留；新增 LS-001–LS-007 与 RA-001–RA-010 均为 TO_READ / abstract-only。
 

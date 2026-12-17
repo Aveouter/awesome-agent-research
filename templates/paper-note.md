@@ -15,6 +15,8 @@
 
 Status（Reading Status）镜像 papers.md 的人工进度，Evidence 是材料核验范围。AI 导读保持人工状态。速读可仅填 Metadata、TL;DR 和 Takeaways，精读再补方法与证据。
 
+归档时 transition 在 Metadata 写入 `- Previous reading status：<原状态>`（仅 ARCHIVED 时存在）；恢复只能等于该值，成功后移除；缺失或 legacy 值不猜测，须人工迁移。见 WORKFLOW.md。
+
 ## TL;DR
 
 一句话总结核心问题与贡献。
@@ -41,4 +43,4 @@ Status（Reading Status）镜像 papers.md 的人工进度，Evidence 是材料�
 
 ## 6. Reading History (Optional)
 
-分次阅读/重读日期、补充信息与理解变化；归档/恢复保留旧状态及理由。更新原页，不建重复笔记。
+分次阅读/重读日期、补充信息与理解变化；归档/恢复保留旧状态及理由。transition 把新记录插入本 H2 章节内、下一 H2 之前；已有 History 标题复用不重建，缺失时才创建本标题。更新原页，不建重复笔记。

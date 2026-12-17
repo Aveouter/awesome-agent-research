@@ -43,6 +43,17 @@ REQUIRED_FILES = {
 PAPER_ID_PATTERN = re.compile(r"^(?:MA|CL|MC|X|LS|RA)-\d{3}$")
 MARKDOWN_LINK_PATTERN = re.compile(r"(?<!!)\[[^\]]+\]\(([^)]+)\)")
 NOTE_LINK_PATTERN = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
+READING_STATUSES = frozenset(STATUSES - {"ARCHIVED"})
+PREVIOUS_STATUS_LINE_PATTERN = re.compile(
+    r"^- Previous reading status[：:].*$", re.MULTILINE
+)
+PREVIOUS_STATUS_VALUE_PATTERN = re.compile(
+    r"^- Previous reading status[：:][ \t]*([A-Za-z_]+)", re.MULTILINE
+)
+HISTORY_HEADING_PATTERN = re.compile(
+    r"^##\s+(?:[0-9]+[.)、]\s*)?(?:Reading\s+History|阅读历史)(?:\s|$|[（(])",
+    re.IGNORECASE,
+)
 
 # Local runtime, cache, and attachment directories are never part of the validated snapshot.
 STAGING_IGNORE_PATTERNS = (
@@ -191,6 +202,21 @@ def validate(root: Path | None = None, tracker: Path | None = None) -> list[str]
 
         if note.resolve() != tracker_note.resolve():
             errors.append(f"{relative_path}: tracker points to a different note")
+        previous_lines = PREVIOUS_STATUS_LINE_PATTERN.findall(content)
+        if len(previous_lines) > 1:
+            errors.append(f"{relative_path}: duplicate Previous reading status metadata")
+        previous = previous_reading_status(content)
+        if note_status_match:
+            note_status = note_status_match.group(1)
+            if note_status == "ARCHIVED":
+                if previous_lines and previous not in READING_STATUSES | LEGACY_STATUSES:
+                    errors.append(
+                        f"{relative_path}: invalid Previous reading status {previous!r}"
+                    )
+            elif previous_lines and note_status in READING_STATUSES:
+                errors.append(
+                    f"{relative_path}: Previous reading status is only valid while Status is ARCHIVED"
+                )
         source_match = re.search(r"^- Paper：\s*(https?://\S+)", content, re.MULTILINE)
         if source_match:
             url = urlsplit(source_match.group(1))
@@ -242,11 +268,128 @@ def validate(root: Path | None = None, tracker: Path | None = None) -> list[str]
     return errors
 
 
-def compatibility_warnings(tracker: Path | None = None) -> list[str]:
+def previous_reading_status(note_content: str) -> str | None:
+    """Return the persisted pre-archive reading status, if one is recorded."""
+    match = PREVIOUS_STATUS_VALUE_PATTERN.search(note_content)
+    return match.group(1) if match else None
+
+
+def _set_previous_reading_status(note_content: str, previous_status: str) -> str:
+    field = f"- Previous reading status：{previous_status}"
+    existing = PREVIOUS_STATUS_LINE_PATTERN.search(note_content)
+    if existing:
+        return note_content[: existing.start()] + field + note_content[existing.end() :]
+    status_line = re.search(r"^- Status[：:].*$", note_content, re.MULTILINE)
+    if status_line is None:
+        raise ValueError("missing Status metadata")
+    after_status = status_line.end()
+    if note_content.startswith("\n", after_status):
+        return (
+            note_content[: after_status + 1]
+            + field
+            + "\n"
+            + note_content[after_status + 1 :]
+        )
+    return note_content + "\n" + field
+
+
+def _remove_previous_reading_status(note_content: str) -> str:
+    return "".join(
+        line
+        for line in note_content.splitlines(keepends=True)
+        if not PREVIOUS_STATUS_LINE_PATTERN.match(line.rstrip("\r\n"))
+    )
+
+
+def _h2_heading_indexes(lines: list[str]) -> list[int]:
+    indexes: list[int] = []
+    fence_marker: str | None = None
+    for index, line in enumerate(lines):
+        fence = re.match(r"(`{3,}|~{3,})", line.lstrip())
+        if fence:
+            marker = fence.group(1)[0]
+            if fence_marker is None:
+                fence_marker = marker
+            elif fence_marker == marker:
+                fence_marker = None
+            continue
+        if fence_marker is None and re.match(r"^##\s", line):
+            indexes.append(index)
+    return indexes
+
+
+def _append_history(note_content: str, entry: str) -> str:
+    """Insert a history entry after existing history records, before the next H2."""
+    lines = note_content.splitlines(keepends=True)
+    h2_indexes = _h2_heading_indexes(lines)
+    history_index = next(
+        (
+            index
+            for index in h2_indexes
+            if HISTORY_HEADING_PATTERN.match(lines[index].rstrip("\r\n"))
+        ),
+        None,
+    )
+    if history_index is None:
+        if not note_content:
+            separator = ""
+        elif note_content.endswith("\n\n"):
+            separator = ""
+        elif note_content.endswith("\n"):
+            separator = "\n"
+        else:
+            separator = "\n\n"
+        return (
+            note_content
+            + separator
+            + "## 6. Reading History (Optional)\n\n"
+            + entry
+            + "\n"
+        )
+
+    next_index = next((index for index in h2_indexes if index > history_index), len(lines))
+    insert_at = next_index
+    while insert_at > history_index + 1 and not lines[insert_at - 1].strip():
+        insert_at -= 1
+    if insert_at == history_index + 1:
+        if not lines[history_index].endswith(("\n", "\r")):
+            lines[history_index] += "\n"
+        lines.insert(history_index + 1, "\n" + entry + "\n")
+    else:
+        if not lines[insert_at - 1].endswith(("\n", "\r")):
+            lines[insert_at - 1] += "\n"
+        lines.insert(insert_at, entry + "\n")
+    return "".join(lines)
+
+
+def compatibility_warnings(
+    tracker: Path | None = None, root: Path | None = None
+) -> list[str]:
+    root, tracker = _resolve_paths(root, tracker)
     warnings = []
     for _, cells in table_rows(tracker):
-        if len(cells) == 8 and (cells[4] in LEGACY_STATUSES or cells[5] in LEGACY_EVIDENCE_LEVELS):
+        if len(cells) != 8:
+            continue
+        if cells[4] in LEGACY_STATUSES or cells[5] in LEGACY_EVIDENCE_LEVELS:
             warnings.append(f"{cells[0]}: legacy {cells[4]} / {cells[5]}; explicit migration required (WORKFLOW.md)")
+        if cells[4] != "ARCHIVED":
+            continue
+        link_match = NOTE_LINK_PATTERN.search(cells[6])
+        previous = None
+        if link_match:
+            note_path = root / link_match.group(1)
+            if note_path.is_file():
+                previous = previous_reading_status(note_path.read_text(encoding="utf-8"))
+        if previous is None:
+            warnings.append(
+                f"{cells[0]}: ARCHIVED without Previous reading status metadata; "
+                "restore requires explicit manual migration (WORKFLOW.md)"
+            )
+        elif previous in LEGACY_STATUSES:
+            warnings.append(
+                f"{cells[0]}: legacy Previous reading status {previous}; "
+                "restore requires explicit manual migration (WORKFLOW.md)"
+            )
     return warnings
 
 
@@ -257,10 +400,28 @@ def print_validation(root: Path | None = None, tracker: Path | None = None) -> i
         for error in errors:
             print(f"- {error}")
         return 1
-    for warning in compatibility_warnings(tracker):
+    for warning in compatibility_warnings(tracker=tracker, root=root):
         print(f"Warning: {warning}")
     print(f"Repository validation passed: {len(table_rows(tracker))} papers checked.")
     return 0
+
+
+def archived_previous_status_counts(
+    root: Path | None = None, tracker: Path | None = None
+) -> Counter:
+    root, tracker = _resolve_paths(root, tracker)
+    counts: Counter = Counter()
+    for _, cells in table_rows(tracker):
+        if len(cells) != 8 or cells[4] != "ARCHIVED":
+            continue
+        link_match = NOTE_LINK_PATTERN.search(cells[6])
+        previous = None
+        if link_match:
+            note_path = root / link_match.group(1)
+            if note_path.is_file():
+                previous = previous_reading_status(note_path.read_text(encoding="utf-8"))
+        counts[previous or "missing"] += 1
+    return counts
 
 
 def print_status() -> int:
@@ -276,6 +437,12 @@ def print_status() -> int:
         print(f"Warning: {warning}")
     print(f"Papers: {len(rows)}")
     print("Status: " + ", ".join(f"{key}={status_counts[key]}" for key in sorted(status_counts)))
+    print(f"Archived: {status_counts.get('ARCHIVED', 0)}")
+    previous_counts = archived_previous_status_counts()
+    print(
+        "Archived previous reading status: "
+        + (", ".join(f"{key}={previous_counts[key]}" for key in sorted(previous_counts)) or "none")
+    )
     print(
         "Evidence: "
         + ", ".join(f"{key}={evidence_counts[key]}" for key in sorted(evidence_counts))
@@ -433,6 +600,29 @@ def _transition_locked(
         return 1
     note_path = root / note_match.group(1)
     note_content = note_path.read_text(encoding="utf-8")
+    if old_status == "ARCHIVED":
+        previous_status = previous_reading_status(note_content)
+        if previous_status is None:
+            print(
+                f"Cannot restore {paper_id}: missing Previous reading status metadata; "
+                "manual migration is required after confirming the prior reading progress "
+                "(see WORKFLOW.md)."
+            )
+            return 1
+        if previous_status in LEGACY_STATUSES or previous_status not in READING_STATUSES:
+            print(
+                f"Cannot restore {paper_id}: legacy or invalid Previous reading status "
+                f"{previous_status!r}; manual migration is required after confirming the "
+                "prior reading progress (see WORKFLOW.md)."
+            )
+            return 1
+        if new_status != previous_status:
+            print(
+                f"Cannot restore {paper_id} to {new_status}: Previous reading status is "
+                f"{previous_status}; restore {previous_status} first and then apply "
+                "the normal transition."
+            )
+            return 1
     updated_note, substitutions = re.subn(
         r"(^- Status：\s*).*$",
         rf"\g<1>{new_status}",
@@ -444,12 +634,15 @@ def _transition_locked(
         print(f"Could not update Status metadata in {note_path.relative_to(root)}")
         return 1
 
+    if new_status == "ARCHIVED":
+        updated_note = _set_previous_reading_status(updated_note, old_status)
+    elif old_status == "ARCHIVED":
+        updated_note = _remove_previous_reading_status(updated_note)
+
     history = f"- {date.today().isoformat()}：Status {old_status} → {new_status}"
     if reason:
         history += f"；{reason}"
-    if "## 6. Reading History" not in updated_note:
-        updated_note = updated_note.rstrip() + "\n\n## 6. Reading History (Optional)\n"
-    updated_note = updated_note.rstrip() + "\n\n" + history + "\n"
+    updated_note = _append_history(updated_note, history)
 
     matched_cells[4] = new_status
     lines[matched_index] = "| " + " | ".join(matched_cells) + " |"
