@@ -109,9 +109,7 @@ def _utcnow() -> datetime:
 
 
 def _format_timestamp(moment: datetime) -> str:
-    if moment.tzinfo is None:
-        moment = moment.replace(tzinfo=timezone.utc)
-    return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return _as_utc(moment).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _build_url(query: str, limit: int, filter_value: str | None) -> str:
@@ -251,6 +249,13 @@ def _decode_json(body: object) -> object:
         ) from None
 
 
+def _timeout_error(timeout: float) -> ArleError:
+    return ArleError(
+        "openalex_timeout",
+        f"OpenAlex request timed out after {timeout} seconds.",
+    )
+
+
 def _request_works(
     url: str,
     *,
@@ -280,35 +285,26 @@ def _request_works(
             retry_headers = getattr(exc, "headers", None) or getattr(exc, "hdrs", None)
             _close_quietly(exc)
         except (TimeoutError, socket.timeout):
-            raise ArleError(
-                "openalex_timeout",
-                f"OpenAlex request timed out after {timeout} seconds.",
-            ) from None
+            raise _timeout_error(timeout) from None
         except urllib.error.URLError as exc:
             if isinstance(exc.reason, (TimeoutError, socket.timeout)):
-                raise ArleError(
-                    "openalex_timeout",
-                    f"OpenAlex request timed out after {timeout} seconds.",
-                ) from None
+                raise _timeout_error(timeout) from None
             raise ArleError(
                 "openalex_unreachable",
                 f"OpenAlex request failed: {exc.reason}",
             ) from None
         else:
-            status = _response_status(response)
-            if status == 200:
-                try:
-                    body = response.read()
-                except (TimeoutError, socket.timeout):
-                    raise ArleError(
-                        "openalex_timeout",
-                        f"OpenAlex request timed out after {timeout} seconds.",
-                    ) from None
-                finally:
-                    _close_quietly(response)
-                return _decode_json(body)
-            retry_headers = getattr(response, "headers", None)
-            _close_quietly(response)
+            try:
+                status = _response_status(response)
+                if status == 200:
+                    try:
+                        body = response.read()
+                    except (TimeoutError, socket.timeout):
+                        raise _timeout_error(timeout) from None
+                    return _decode_json(body)
+                retry_headers = getattr(response, "headers", None)
+            finally:
+                _close_quietly(response)
         if _is_retryable_status(status) and attempt < MAX_RETRIES:
             delay = _retry_delay(attempt, retry_headers, clock())
             logger.warning(
