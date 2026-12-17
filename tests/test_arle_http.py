@@ -9,6 +9,7 @@ from __future__ import annotations
 import http.client
 import io
 import json
+import re
 import shutil
 import socket
 import sqlite3
@@ -101,6 +102,98 @@ def _collect_refs(node):
     return found
 
 
+def _json_type_matches(value, expected):
+    if expected == "object":
+        return isinstance(value, dict)
+    if expected == "array":
+        return isinstance(value, list)
+    if expected == "string":
+        return isinstance(value, str)
+    if expected == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if expected == "number":
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if expected == "boolean":
+        return isinstance(value, bool)
+    if expected == "null":
+        return value is None
+    raise AssertionError("unsupported schema type %r" % (expected,))
+
+
+def _assert_matches_schema(document, schema, value, where="$"):
+    """A deliberately small JSON Schema 2020-12 subset for the fixed contract."""
+    if not isinstance(schema, dict):
+        raise AssertionError("%s: schema must be an object" % where)
+    if "$ref" in schema:
+        ref = schema["$ref"]
+        if not ref.startswith("#/"):
+            raise AssertionError("%s: unsupported ref %r" % (where, ref))
+        _assert_matches_schema(document, _lookup_ref(document, ref), value, where)
+    for index, sub in enumerate(schema.get("allOf", [])):
+        _assert_matches_schema(document, sub, value, "%s.allOf[%d]" % (where, index))
+    if "anyOf" in schema:
+        failures = []
+        for sub in schema["anyOf"]:
+            try:
+                _assert_matches_schema(document, sub, value, where)
+            except AssertionError as exc:
+                failures.append(str(exc))
+            else:
+                break
+        else:
+            raise AssertionError("%s: anyOf did not match: %s" % (where, failures[:2]))
+    if "type" in schema:
+        expected_types = schema["type"]
+        if isinstance(expected_types, str):
+            expected_types = [expected_types]
+        if not any(_json_type_matches(value, item) for item in expected_types):
+            raise AssertionError(
+                "%s: expected type %r, got %r" % (where, expected_types, type(value).__name__)
+            )
+    if "const" in schema and value != schema["const"]:
+        raise AssertionError("%s: expected const %r, got %r" % (where, schema["const"], value))
+    if "enum" in schema and value not in schema["enum"]:
+        raise AssertionError("%s: %r not in enum %r" % (where, value, schema["enum"]))
+    if isinstance(value, str):
+        if "minLength" in schema and len(value) < schema["minLength"]:
+            raise AssertionError("%s: shorter than minLength" % where)
+        if "pattern" in schema and re.search(schema["pattern"], value) is None:
+            raise AssertionError("%s: does not match pattern %r" % (where, schema["pattern"]))
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if "minimum" in schema and value < schema["minimum"]:
+            raise AssertionError("%s: below minimum" % where)
+        if "maximum" in schema and value > schema["maximum"]:
+            raise AssertionError("%s: above maximum" % where)
+        if "exclusiveMinimum" in schema and value <= schema["exclusiveMinimum"]:
+            raise AssertionError("%s: not above exclusiveMinimum" % where)
+    if isinstance(value, list):
+        if "minItems" in schema and len(value) < schema["minItems"]:
+            raise AssertionError("%s: too few items" % where)
+        if "maxItems" in schema and len(value) > schema["maxItems"]:
+            raise AssertionError("%s: too many items" % where)
+        if "items" in schema:
+            for index, item in enumerate(value):
+                _assert_matches_schema(
+                    document, schema["items"], item, "%s[%d]" % (where, index)
+                )
+    if isinstance(value, dict):
+        for name in schema.get("required", []):
+            if name not in value:
+                raise AssertionError("%s: missing required property %r" % (where, name))
+        properties = schema.get("properties", {})
+        for name, item in value.items():
+            if name in properties:
+                _assert_matches_schema(
+                    document, properties[name], item, "%s.%s" % (where, name)
+                )
+            elif schema.get("additionalProperties") is False:
+                raise AssertionError("%s: unexpected property %r" % (where, name))
+            elif isinstance(schema.get("additionalProperties"), dict):
+                _assert_matches_schema(
+                    document, schema["additionalProperties"], item, "%s.%s" % (where, name)
+                )
+
+
 class HttpApiTestBase(unittest.TestCase):
     maxDiff = None
 
@@ -185,6 +278,47 @@ class HttpApiTestBase(unittest.TestCase):
             return response.status, json.loads(raw.decode("utf-8")), response.headers, raw
         finally:
             connection.close()
+
+    def raw_request(
+        self,
+        method,
+        target,
+        *,
+        headers=None,
+        body=b"",
+        auto_host=True,
+        auto_length=True,
+    ):
+        """Send raw HTTP bytes and parse one JSON response envelope."""
+        sent = list(headers or [])
+        names = {name.lower() for name, _value in sent}
+        if auto_host and "host" not in names:
+            sent.append(("Host", "127.0.0.1:%d" % self.port))
+        if "connection" not in names:
+            sent.append(("Connection", "close"))
+        if auto_length and "content-length" not in names and method == "POST":
+            sent.append(("Content-Length", str(len(body))))
+        head = [("%s %s HTTP/1.1" % (method, target)).encode("ascii")]
+        for name, value in sent:
+            head.append(name.encode("ascii") + b": " + str(value).encode("latin-1"))
+        payload_bytes = b"\r\n".join(head) + b"\r\n\r\n" + body
+        with socket.create_connection(("127.0.0.1", self.port), timeout=15) as sock:
+            sock.sendall(payload_bytes)
+            chunks = []
+            while True:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        raw = b"".join(chunks)
+        response_head, separator, response_body = raw.partition(b"\r\n\r\n")
+        if not separator:
+            raise AssertionError("server returned no HTTP response: %r" % (raw[:200],))
+        status = int(response_head.split(b" ", 2)[1])
+        payload = (
+            json.loads(response_body.decode("utf-8")) if response_body else None
+        )
+        return status, payload, response_head, raw
 
     def assert_success(self, status, payload, raw):
         self.assertEqual(status, 200, raw.decode("utf-8"))
@@ -298,11 +432,95 @@ class HttpApiContractTests(HttpApiTestBase):
         for ref in _collect_refs(document):
             self.assertTrue(ref.startswith("#/"), ref)
             _lookup_ref(document, ref)
+        common_post_responses = {"200", "400", "403", "405", "411", "413", "415", "500"}
+        for path in ("/search-papers", "/search-passages", "/research"):
+            self.assertEqual(
+                set(document["paths"][path]["post"]["responses"]), common_post_responses
+            )
+        self.assertEqual(
+            set(document["paths"]["/verify-claim"]["post"]["responses"]),
+            common_post_responses | {"404"},
+        )
+        self.assertEqual(
+            set(document["paths"]["/runs/{id}"]["get"]["responses"]),
+            {"200", "400", "403", "404", "405", "500"},
+        )
+        self.assertEqual(
+            set(document["paths"]["/openapi.json"]["get"]["responses"]),
+            {"200", "400", "403", "405", "500"},
+        )
 
         status2, document2, _headers, raw2 = self.request("GET", "/openapi.json")
         self.assertEqual(status2, 200)
         self.assertEqual(document2, document)
         self.assertEqual(raw2, raw)
+
+    def test_live_success_responses_conform_to_openapi_schemas(self):
+        def check(path, method, payload):
+            schema = OPENAPI_DOCUMENT["paths"][path][method]["responses"]["200"][
+                "content"
+            ]["application/json"]["schema"]
+            _assert_matches_schema(OPENAPI_DOCUMENT, schema, payload)
+
+        status, payload, _headers, raw = self.request(
+            "POST", "/search-papers", {"query": "synthetic", "limit": 1}
+        )
+        self.assert_success(status, payload, raw)
+        check("/search-papers", "post", payload)
+
+        status, payload, _headers, raw = self.request(
+            "POST", "/search-passages", {"query": "accuracy", "k": 2}
+        )
+        self.assert_success(status, payload, raw)
+        check("/search-passages", "post", payload)
+
+        status, payload, _headers, raw = self.request(
+            "POST",
+            "/verify-claim",
+            {"request": self.verification_request(), "max_tokens": 8000, "timeout": 5},
+        )
+        self.assert_success(status, payload, raw)
+        check("/verify-claim", "post", payload)
+        # T15 claim-level checks deliberately have evidence_id null; the fixed
+        # contract must describe that real response shape (still required).
+        self.assertTrue(
+            any(item["evidence_id"] is None for item in payload["data"]["checks"]),
+            "fixture must exercise a claim-level check with evidence_id null",
+        )
+        check_record = OPENAPI_DOCUMENT["components"]["schemas"]["CheckRecord"]
+        self.assertIn("evidence_id", check_record["required"])
+        self.assertEqual(
+            check_record["properties"]["evidence_id"]["type"], ["string", "null"]
+        )
+
+        status, payload, _headers, raw = self.request(
+            "POST",
+            "/research",
+            {
+                "question": RESEARCH_QUESTION,
+                "max_papers": 1,
+                "max_calls": 0,
+                "max_seconds": 30,
+                "k": 1,
+                "call_timeout": 5,
+            },
+        )
+        self.assert_success(status, payload, raw)
+        check("/research", "post", payload)
+        run_id = payload["data"]["run_id"]
+
+        status, run_payload, _headers, raw = self.request("GET", "/runs/" + run_id)
+        self.assert_success(status, run_payload, raw)
+        check("/runs/{id}", "get", run_payload)
+
+        status, error_payload, _headers, raw = self.request(
+            "POST", "/search-papers", {"query": "   "}
+        )
+        self.assert_error((status, error_payload, None, raw), 400, "invalid_query")
+        error_schema = OPENAPI_DOCUMENT["paths"]["/search-papers"]["post"][
+            "responses"
+        ]["400"]["content"]["application/json"]["schema"]
+        _assert_matches_schema(OPENAPI_DOCUMENT, error_schema, error_payload)
 
     def test_search_papers_success_matches_cli_envelope(self):
         body = {"query": "synthetic", "limit": 10}
@@ -669,25 +887,203 @@ class HttpApiErrorAndSecurityTests(HttpApiTestBase):
             connection.close()
         self.assertEqual(count, 2)
 
-    def test_missing_content_length_is_411_envelope(self):
-        with socket.create_connection(("127.0.0.1", self.port), timeout=10) as sock:
-            sock.sendall(
-                b"POST /search-papers HTTP/1.1\r\n"
-                b"Host: 127.0.0.1\r\n"
-                b"Connection: close\r\n"
-                b"\r\n"
+    def test_host_header_must_match_actual_loopback_authority(self):
+        for host in (
+            "localhost:%d" % self.port,
+            "127.0.0.1:%d" % self.port,
+            "127.0.0.2:%d" % self.port,
+            "[::1]:%d" % self.port,
+            "LOCALHOST:%d" % self.port,
+        ):
+            with self.subTest(host=host):
+                status, payload, _headers, raw = self.request(
+                    "GET", "/openapi.json", headers={"Host": host}
+                )
+                self.assertEqual(status, 200, raw.decode("utf-8"))
+                self.assertEqual(payload.get("openapi"), OPENAPI_DOCUMENT["openapi"])
+
+        other_port = self.port + 1 if self.port < 65535 else self.port - 1
+        rejected = [
+            "evil.example:%d" % self.port,
+            "evil.example:9999",
+            "127.0.0.1:%d" % other_port,
+            "127.0.0.1",
+            "localhost",
+            "",
+            "localhost:%d@evil.example" % self.port,
+            "127.0.0.1:%d/x" % self.port,
+        ]
+        for host in rejected:
+            with self.subTest(rejected=host):
+                response = self.request(
+                    "GET", "/openapi.json", headers={"Host": host}
+                )
+                self.assert_error(response, 403, "invalid_host")
+
+        missing = self.raw_request("GET", "/openapi.json", auto_host=False)
+        self.assert_error(missing, 403, "invalid_host")
+        duplicate = self.raw_request(
+            "GET",
+            "/openapi.json",
+            headers=[
+                ("Host", "127.0.0.1:%d" % self.port),
+                ("Host", "127.0.0.1:%d" % self.port),
+            ],
+        )
+        self.assert_error(duplicate, 403, "invalid_host")
+        status, payload, _headers, raw = self.request("GET", "/openapi.json")
+        self.assertEqual(status, 200, raw.decode("utf-8"))
+
+    def test_post_requires_application_json_content_type(self):
+        for content_type in (
+            "application/json; charset=utf-8",
+            "APPLICATION/JSON",
+        ):
+            with self.subTest(content_type=content_type):
+                status, payload, _headers, raw = self.request(
+                    "POST",
+                    "/search-papers",
+                    raw_body=b'{"query":"synthetic"}',
+                    headers={"Content-Type": content_type},
+                )
+                self.assert_success(status, payload, raw)
+        for content_type in (
+            "text/plain",
+            "application/x-www-form-urlencoded",
+            "application/json-patch+json",
+            "application/jsonx",
+            "",
+        ):
+            with self.subTest(content_type=content_type):
+                response = self.request(
+                    "POST",
+                    "/search-papers",
+                    raw_body=b'{"query":"synthetic"}',
+                    headers={"Content-Type": content_type},
+                )
+                self.assert_error(response, 415, "unsupported_media_type")
+        missing = self.raw_request(
+            "POST", "/search-papers", body=b'{"query":"synthetic"}'
+        )
+        self.assert_error(missing, 415, "unsupported_media_type")
+        duplicate = self.raw_request(
+            "POST",
+            "/search-papers",
+            body=b'{"query":"synthetic"}',
+            headers=[
+                ("Content-Type", "application/json"),
+                ("Content-Type", "text/plain"),
+            ],
+        )
+        self.assert_error(duplicate, 415, "unsupported_media_type")
+        status, payload, _headers, raw = self.request(
+            "POST", "/search-papers", {"query": "synthetic"}
+        )
+        self.assert_success(status, payload, raw)
+
+    def test_absolute_form_targets_and_empty_query_marker_are_rejected(self):
+        body = b'{"query":"synthetic"}'
+        absolute = self.raw_request(
+            "POST",
+            "http://127.0.0.1:%d/search-papers" % self.port,
+            headers=[("Content-Type", "application/json")],
+            body=body,
+        )
+        self.assert_error(absolute, 400, "invalid_request")
+        absolute_get = self.raw_request(
+            "GET", "http://127.0.0.1:%d/openapi.json" % self.port
+        )
+        self.assert_error(absolute_get, 400, "invalid_request")
+        protocol_relative = self.raw_request("GET", "//openapi.json")
+        self.assert_error(protocol_relative, 400, "invalid_request")
+
+        empty_query = self.request(
+            "POST", "/search-papers?", {"query": "synthetic"}
+        )
+        self.assert_error(empty_query, 400, "invalid_request")
+        empty_get_query = self.request("GET", "/openapi.json?")
+        self.assert_error(empty_get_query, 400, "invalid_request")
+        status, payload, _headers, raw = self.request(
+            "POST", "/search-papers", {"query": "synthetic"}
+        )
+        self.assert_success(status, payload, raw)
+
+    def test_invalid_or_extreme_content_length_keeps_t06_envelope(self):
+        bad_values = ["abc", "-1", "+5", "1, 1", "5" * 5000, "\u00b2"]
+        for value in bad_values:
+            with self.subTest(content_length=value[:20]):
+                response = self.raw_request(
+                    "POST",
+                    "/search-papers",
+                    headers=[
+                        ("Content-Type", "application/json"),
+                        ("Content-Length", value),
+                    ],
+                )
+                self.assert_error(response, 400, "invalid_content_length")
+        status, payload, _headers, raw = self.request(
+            "POST", "/search-papers", {"query": "synthetic"}
+        )
+        self.assert_success(status, payload, raw)
+
+    def test_core_arlerror_database_failure_maps_to_500(self):
+        connection = sqlite3.connect(str(self.db))
+        try:
+            connection.execute(
+                "CREATE TRIGGER t19_fail_claim_insert BEFORE INSERT ON claims "
+                "BEGIN SELECT RAISE(ABORT, 't19 simulated claim write failure'); END"
             )
-            chunks = []
-            while True:
-                chunk = sock.recv(65536)
-                if not chunk:
-                    break
-                chunks.append(chunk)
-        raw = b"".join(chunks)
-        head, body = raw.split(b"\r\n\r\n", 1)
-        self.assertTrue(head.startswith(b"HTTP/1.1 411"), head)
-        payload = json.loads(body.decode("utf-8"))
-        self.assert_error((411, payload, None, body), 411, "length_required")
+            connection.commit()
+        finally:
+            connection.close()
+        response = self.request(
+            "POST", "/verify-claim", {"request": self.verification_request()}
+        )
+        self.assert_error(response, 500, "database_error")
+
+    def test_core_arlerror_research_run_corrupt_maps_to_500(self):
+        status, payload, _headers, raw = self.request(
+            "POST",
+            "/research",
+            {
+                "question": RESEARCH_QUESTION,
+                "max_papers": 1,
+                "max_calls": 0,
+                "max_seconds": 30,
+                "k": 1,
+                "call_timeout": 5,
+            },
+        )
+        self.assert_success(status, payload, raw)
+        run_id = payload["data"]["run_id"]
+        connection = sqlite3.connect(str(self.db))
+        try:
+            connection.execute(
+                "UPDATE research_artifacts SET content = ? WHERE run_id = ?",
+                ("not valid json", run_id),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+        response = self.request("GET", "/runs/" + run_id)
+        self.assert_error(response, 500, "research_run_corrupt")
+
+    def test_unknown_core_arlerror_maps_to_500(self):
+        with mock.patch(
+            "arle.api.http.search_works",
+            side_effect=ArleError("unexpected_core_failure", "simulated server bug"),
+        ):
+            response = self.request("POST", "/search-papers", {"query": "x"})
+        self.assert_error(response, 500, "unexpected_core_failure")
+
+    def test_missing_content_length_is_411_envelope(self):
+        response = self.raw_request(
+            "POST",
+            "/search-papers",
+            headers=[("Content-Type", "application/json")],
+            auto_length=False,
+        )
+        self.assert_error(response, 411, "length_required")
 
     def test_wrong_method_is_405_with_allow_header(self):
         for method, path, allow in [
