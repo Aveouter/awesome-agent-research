@@ -13,9 +13,9 @@ from ..research import (
     DEFAULT_MAX_TOKENS,
     ResearchLimits,
     get_research_run,
-    run_research,
 )
 from ..retrieval.bm25 import DEFAULT_K
+from ..runs import start_research_job
 
 NAME = "research"
 
@@ -34,6 +34,15 @@ def register(subparsers) -> None:
         ),
     )
     parser.add_argument("--question", required=True, help="Non-empty research question.")
+    parser.add_argument(
+        "--idempotency-key",
+        default=None,
+        metavar="KEY",
+        help=(
+            "Reuse the same job for an identical request; a different request "
+            "with the same key returns idempotency_conflict."
+        ),
+    )
     parser.add_argument(
         "--max-papers",
         type=int,
@@ -109,7 +118,7 @@ def register(subparsers) -> None:
     )
     parser.set_defaults(handler=handle)
 
-    for command_name in ("get-research-run", "get-run"):
+    for command_name in ("get-research-run",):
         get_parser = subparsers.add_parser(
             command_name,
             help="Read a persisted research run, its evidence package and artifacts.",
@@ -132,7 +141,7 @@ def handle(args) -> CommandResult:
         call_timeout_seconds=args.call_timeout,
     )
     with use_database(args.db) as connection:
-        outcome = run_research(
+        outcome = start_research_job(
             connection,
             args.question,
             limits=limits,
@@ -141,6 +150,7 @@ def handle(args) -> CommandResult:
             extraction_model=args.model,
             verifier_model=args.verifier_model,
             external=bool(args.external),
+            idempotency_key=getattr(args, "idempotency_key", None),
         )
     return success(outcome.package, warnings=list(outcome.warnings))
 

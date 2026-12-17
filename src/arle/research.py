@@ -385,12 +385,14 @@ class _ResearchState:
         verifier_model: str | None,
         clock: Callable[[], float],
         now: Callable[[], str],
+        cancellation: Callable[[], bool] | None = None,
     ) -> None:
         self.connection = connection
         self.question = question
         self.limits = limits
         self.clock = clock
         self.now = now
+        self.cancellation = cancellation
         self.start_tick = clock()
         self.deadline = self.start_tick + limits.max_seconds
         self.started_at = now()
@@ -416,6 +418,7 @@ class _ResearchState:
         self.budget_events: list[dict] = []
         self.provider_errors: list[dict] = []
         self.stop_requested = False
+        self.cancelled = False
         self.extracted_propositions: list[str] = []
         self.extracted_works: set[str] = set()
         self.claims_extracted = 0
@@ -473,10 +476,25 @@ class _ResearchState:
         )
         self.stop_requested = True
 
+    def check_cancelled(self) -> bool:
+        """Record a cooperative cancel request at the next safe checkpoint."""
+        if self.cancelled:
+            self.stop_requested = True
+            return True
+        if self.stop_requested:
+            return False
+        if self.cancellation is not None and self.cancellation():
+            self.cancelled = True
+            self.stop_requested = True
+            return True
+        return False
+
     def _time_blocker(
         self, stage: str, work_id: str | None = None, claim_id: str | None = None
     ) -> bool:
         if self.stop_requested:
+            return True
+        if self.check_cancelled():
             return True
         elapsed = self.clock() - self.start_tick
         if elapsed < self.limits.max_seconds:
@@ -495,6 +513,8 @@ class _ResearchState:
         self, stage: str, work_id: str | None = None, claim_id: str | None = None
     ) -> bool:
         if self.stop_requested:
+            return True
+        if self.check_cancelled():
             return True
         if self.meter.calls >= self.limits.max_calls:
             self._add_budget(
@@ -944,6 +964,15 @@ class _ResearchState:
                 claim_ids=[first["claim_id"]] if first["claim_id"] else [],
             )
 
+        if self.cancelled:
+            add(
+                "cancelled",
+                "Should the cancelled research run be resumed under the same run_id "
+                "or submitted again?",
+                "The run was cancelled cooperatively before its next stage; only "
+                "completed results are included.",
+            )
+
         if not self.claims and stop_reason == "insufficient_evidence" and not items:
             add(
                 "insufficient_evidence",
@@ -1200,13 +1229,15 @@ def run_research(
     external: bool = False,
     clock: Callable[[], float] = time.monotonic,
     now: Callable[[], str] = _utc_now,
+    cancellation: Callable[[], bool] | None = None,
+    run_id: str | None = None,
 ) -> ResearchOutcome:
     """Run the local research pipeline, persist it, and return its package."""
 
     limits = limits or ResearchLimits()
     question = validate_question(question)
     validate_limits(limits)
-    run_id = str(uuid.uuid4())
+    run_id = run_id or str(uuid.uuid4())
     snapshot = _corpus_snapshot(connection)
     local_protocol, selected, excluded = _local_candidates(
         connection, question, limits.max_papers, limits.k
@@ -1222,7 +1253,9 @@ def run_research(
         verifier_model=verifier_model,
         clock=clock,
         now=now,
+        cancellation=cancellation,
     )
+    state.check_cancelled()
     state.register_selected(selected)
     if excluded:
         state._add_budget(
@@ -1233,7 +1266,7 @@ def run_research(
             stop=False,
         )
 
-    if external:
+    if external and not state.check_cancelled():
         external_protocol, extra_candidates = _external_search(
             question, limits, selected
         )
@@ -1260,6 +1293,7 @@ def run_research(
             selected,
         )
 
+    state.check_cancelled()
     state.finalize_papers()
 
     comparison = None
@@ -1272,7 +1306,12 @@ def run_research(
         connection, state.claims
     )
 
-    if state.provider_errors:
+    if state.cancelled:
+        stop_reason = "cancelled"
+        stop_detail = (
+            "Cancelled cooperatively before the next stage; partial results are retained."
+        )
+    elif state.provider_errors:
         stop_reason = "provider_error"
         stop_detail = state.provider_errors[0]["message"]
     elif state.budget_events:

@@ -7,6 +7,7 @@ new job tests on the same synthetic corpus.
 """
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import shutil
@@ -62,7 +63,7 @@ def _sha(text):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-class InjectedCrash(Exception):
+class InjectedCrash(BaseException):
     """Raised by a failpoint to simulate an abrupt worker crash."""
 
 
@@ -161,7 +162,7 @@ class RunControlTests(ResearchTestBase):
         subparsers = [
             action
             for action in parser._actions
-            if isinstance(action, __import__("argparse")._SubParsersAction)
+            if isinstance(action, argparse._SubParsersAction)
         ]
         self.assertEqual(len(subparsers), 1)
         for name in ("research", "get-run", "get-research-run", "resume", "cancel"):
@@ -434,8 +435,9 @@ class RunControlTests(ResearchTestBase):
                 verification_provider=verifier,
             )
             after = get_research_job(connection, run_id)
-        self.assertEqual(provider.calls, 4)
-        self.assertEqual(provider.calls - before_resume, 3)
+        self.assertEqual(provider.calls, 2)
+        self.assertEqual(provider.calls - before_resume, 1)
+        self.assertEqual(verifier.calls, 2)
         self.assertEqual(outcome.package["execution"]["stop_reason"], "completed")
         self.assertEqual(outcome.package["execution"]["usage"]["calls"], 4)
         self.assertEqual(after["state"], "completed")
@@ -458,6 +460,25 @@ class RunControlTests(ResearchTestBase):
 
         loaded = self.run_ok("get-research-run", "--run-id", run_id)["data"]
         self.assertEqual(loaded["package"], outcome.package)
+
+    def test_cli_resume_continues_an_interrupted_job_from_its_recorded_checkpoints(self):
+        _fixture, provider, verifier, detail, _seen = self.interrupt_after_first_extract()
+        self.assertEqual(provider.calls, 1)
+        with mock.patch("arle.runs.build_provider", return_value=provider), mock.patch(
+            "arle.runs.build_verifier_provider", return_value=verifier
+        ):
+            code, payload, raw = _run_cli(
+                ["--db", str(self.db), "resume", "--run-id", detail["run_id"]]
+            )
+        self.assertEqual(code, 0, msg=raw.decode("utf-8"))
+        self.assertEqual(payload["errors"], [])
+        package = payload["data"]
+        self.assertEqual(package["execution"]["stop_reason"], "completed")
+        self.assertEqual(provider.calls, 2)
+        self.assertEqual(verifier.calls, 2)
+        after = self.run_ok("get-run", "--run-id", detail["run_id"])["data"]
+        self.assertEqual(after["state"], "completed")
+        self.assertEqual(after["package"], package)
 
     def test_cancel_after_extract_returns_partial_package_without_new_calls(self):
         fixture, provider, verifier, detail, _seen = self.interrupt_after_first_extract()
