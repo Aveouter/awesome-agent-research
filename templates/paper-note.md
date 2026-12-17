@@ -13,7 +13,7 @@
 - Evidence level：abstract-only
 - Read date：
 
-Status（Reading Status）镜像 papers.md 的人工进度，Evidence 是材料核验范围。AI 导读保持人工状态。速读可仅填 Metadata、TL;DR 和 Takeaways，精读再补方法与证据。
+Status（Reading Status）镜像 papers.md 的人工进度，Evidence 是材料核验范围。AI 导读保持人工状态。速读可仅填 Metadata、TL;DR 和 Takeaways，精读再补方法与证据。`Evidence level：full-paper` 时另需非空 `Version` 与至少一条 `- Evidence locator：<section/page/table/figure>`；skimmed / abstract-only 不要求。
 
 归档时 transition 在 Metadata 写入 `- Previous reading status：<原状态>`（仅 ARCHIVED 时存在）；恢复只能等于该值，成功后移除；缺失或 legacy 值不猜测，须人工迁移。见 WORKFLOW.md。
 
@@ -30,6 +30,10 @@ Status（Reading Status）镜像 papers.md 的人工进度，Evidence 是材料�
 核心思想、技术流程、关键机制。
 
 ## 3. Evidence
+
+full-paper 至少一条（只检查定位存在与形态，不保证语义支持）：
+
+- Evidence locator：<section/page/table/figure>
 
 实验设置、数据集、指标、结果、原文版本与页码/图表。区分作者报告、直接证据和间接观察；未核实写“原文尚未核实”，缺失写“原文未报告”。
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import importlib.util
 import io
+import json
 import shutil
 import tempfile
 import unittest
@@ -42,6 +43,17 @@ class WorkflowTest(unittest.TestCase):
             "- Paper：https://example.com/paper\n"
             "- Status：TO_READ（AI 导读已建，本人待精读）\n"
             "- Evidence level：skimmed\n",
+            encoding="utf-8",
+        )
+        (self.root / "references").mkdir()
+        self.mapping_path = self.root / "references/paper-citekeys.json"
+        self.bibliography_path = self.root / "references/library.bib"
+        self.write_citekeys({"MA-001": "example2025paper"})
+        self.bibliography_path.write_text(
+            "@article{example2025paper,\n"
+            "  title = {Example},\n"
+            "  year = {2025}\n"
+            "}\n",
             encoding="utf-8",
         )
         self.root_patch = mock.patch.object(workflow, "ROOT", self.root)
@@ -88,9 +100,36 @@ class WorkflowTest(unittest.TestCase):
         with mock.patch.object(workflow, "REQUIRED_FILES", set()):
             return workflow.validate()
 
+    def write_citekeys(self, mapping: dict[str, str]) -> None:
+        self.mapping_path.write_text(
+            json.dumps(mapping, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
+    def add_citation(self, paper_id: str, citekey: str) -> None:
+        mapping = json.loads(self.mapping_path.read_text(encoding="utf-8"))
+        mapping[paper_id] = citekey
+        self.write_citekeys(mapping)
+        with self.bibliography_path.open("a", encoding="utf-8") as handle:
+            handle.write(
+                f"\n@misc{{{citekey},\n  title = {{Synthetic paper {paper_id}}},\n}}\n"
+            )
+
     def transition(self, status: str, reason: str | None = None, paper_id: str = "MA-001") -> int:
         with mock.patch.object(workflow, "REQUIRED_FILES", set()):
             return workflow.transition(paper_id, status, reason)
+
+    def make_full_paper(self, extra_metadata: str = "") -> None:
+        self.tracker.write_text(
+            self.tracker.read_text(encoding="utf-8").replace("| skimmed |", "| full-paper |"),
+            encoding="utf-8",
+        )
+        note = self.note.read_text(encoding="utf-8").replace(
+            "Evidence level：skimmed", "Evidence level：full-paper"
+        )
+        if extra_metadata:
+            note = note.replace("- Status：", extra_metadata + "- Status：")
+        self.note.write_text(note, encoding="utf-8")
 
     def make_archived_without_previous_status(self, previous: str | None = None) -> None:
         self.tracker.write_text(
@@ -314,6 +353,7 @@ class WorkflowTest(unittest.TestCase):
         (self.root / "notes/second.md").write_text(second, encoding="utf-8")
         with self.tracker.open("a", encoding="utf-8") as f:
             f.write("| MA-002 | 多 Agent | 2025 | Other title | TO_READ | skimmed | [note](notes/second.md) | 阅读 |\n")
+        self.add_citation("MA-002", "example2025second")
         self.assertEqual(self.check(), [])
 
     def test_validate_does_not_merge_similar_titles_or_cross_site_paths(self):
@@ -334,6 +374,7 @@ class WorkflowTest(unittest.TestCase):
         (self.root / "notes/second.md").write_text(second, encoding="utf-8")
         with self.tracker.open("a", encoding="utf-8") as f:
             f.write("| MA-002 | 多 Agent | 2025 | Example sibling | TO_READ | skimmed | [note](notes/second.md) | 阅读 |\n")
+        self.add_citation("MA-002", "example2025second")
         self.assertEqual(self.check(), [])
 
     def test_version_metadata_is_independent_from_source_identity(self):
@@ -442,6 +483,13 @@ class WorkflowTest(unittest.TestCase):
     def test_ai_evidence_does_not_change_human_status(self):
         for p in [self.tracker, self.note]:
             p.write_text(p.read_text(encoding="utf-8").replace("skimmed", "full-paper"), encoding="utf-8")
+        self.note.write_text(
+            self.note.read_text(encoding="utf-8").replace(
+                "- Status：",
+                "- Version：v1\n- Evidence locator：Section 3, Table 2\n- Status：",
+            ),
+            encoding="utf-8",
+        )
         self.assertEqual(self.check(), [])
         self.assertIn("Status：TO_READ", self.note.read_text(encoding="utf-8"))
 
@@ -482,6 +530,7 @@ class WorkflowTest(unittest.TestCase):
                 paper_id = f"{prefix}-001"
                 self.tracker.write_text(tracker.replace("MA-001", paper_id), encoding="utf-8")
                 self.note.write_text(note.replace("MA-001", paper_id), encoding="utf-8")
+                self.write_citekeys({paper_id: "example2025paper"})
                 self.assertEqual(self.check(), [])
 
     def test_unknown_id_family_is_rejected(self) -> None:
@@ -846,6 +895,7 @@ class WorkflowTest(unittest.TestCase):
                 "| MA-002 | 多 Agent | 2025 | Second | TO_READ | skimmed | "
                 "[导读](notes/second.md) | 精读 |\n"
             )
+        self.add_citation("MA-002", "example2025second")
         self.assertEqual(self.transition("DEEP_READ", None, "MA-001"), 0)
         self.assertEqual(self.transition("SKIMMED", None, "MA-002"), 0)
         self.assertEqual(self.transition("ARCHIVED", "暂缓", "MA-001"), 0)
@@ -869,6 +919,254 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn("Status: TO_READ=1", output.getvalue())
         self.assertIn("Archived: 0", output.getvalue())
         self.assertIn("Archived previous reading status: none", output.getvalue())
+
+    def test_validate_rejects_empty_bibliography(self) -> None:
+        for bibliography in ("", "% comment only\n", "@comment{only a comment}\n"):
+            with self.subTest(bibliography=bibliography):
+                self.bibliography_path.write_text(bibliography, encoding="utf-8")
+                self.assertIn(
+                    "references/library.bib: no BibTeX entries found",
+                    "\n".join(self.check()),
+                )
+
+    def test_validate_rejects_duplicate_bibliography_citekeys(self) -> None:
+        self.bibliography_path.write_text(
+            "@article{example2025paper, title = {First}}\n"
+            "@article{example2025paper, title = {Second}}\n",
+            encoding="utf-8",
+        )
+        errors = "\n".join(self.check())
+        self.assertIn(
+            "references/library.bib: duplicate citekey 'example2025paper'", errors
+        )
+        self.assertIn("lines 1 and 2", errors)
+
+    def test_validate_rejects_missing_and_orphan_citekey_mappings(self) -> None:
+        self.write_citekeys({})
+        errors = "\n".join(self.check())
+        self.assertIn(
+            "references/paper-citekeys.json: missing mapping for paper ID MA-001",
+            errors,
+        )
+        self.assertIn(
+            "references/library.bib: orphan citekey 'example2025paper'", errors
+        )
+
+        self.write_citekeys({"MA-001": "example2025paper", "MA-999": "example2025other"})
+        errors = "\n".join(self.check())
+        self.assertIn("references/paper-citekeys.json: orphan paper ID MA-999", errors)
+        self.assertIn(
+            "references/paper-citekeys.json: citekey 'example2025other' for MA-999 "
+            "is missing from references/library.bib",
+            errors,
+        )
+
+    def test_validate_rejects_mapping_to_a_citekey_absent_from_bibliography(self) -> None:
+        self.write_citekeys({"MA-001": "example2025unknown"})
+        errors = "\n".join(self.check())
+        self.assertIn(
+            "references/paper-citekeys.json: citekey 'example2025unknown' for MA-001 "
+            "is missing from references/library.bib",
+            errors,
+        )
+        self.assertIn(
+            "references/library.bib: orphan citekey 'example2025paper'", errors
+        )
+
+    def test_validate_rejects_duplicate_citekey_assignments(self) -> None:
+        second_note = (
+            self.note.read_text(encoding="utf-8")
+            .replace("MA-001", "MA-002")
+            .replace("https://example.com/paper", "https://example.com/second")
+        )
+        (self.root / "notes/second.md").write_text(second_note, encoding="utf-8")
+        with self.tracker.open("a", encoding="utf-8") as handle:
+            handle.write(
+                "| MA-002 | 多 Agent | 2025 | Second | TO_READ | skimmed | "
+                "[导读](notes/second.md) | 阅读 |\n"
+            )
+        self.write_citekeys(
+            {"MA-001": "example2025paper", "MA-002": "example2025paper"}
+        )
+        errors = "\n".join(self.check())
+        self.assertIn(
+            "references/paper-citekeys.json: duplicate citekey 'example2025paper'",
+            errors,
+        )
+
+    def test_validate_rejects_duplicate_paper_id_entries_in_mapping(self) -> None:
+        self.mapping_path.write_text(
+            '{"MA-001": "example2025paper", "MA-001": "example2025paper"}\n',
+            encoding="utf-8",
+        )
+        self.assertIn("duplicate paper ID", "\n".join(self.check()))
+
+    def test_validate_accepts_nested_bibtex_fixture(self) -> None:
+        self.bibliography_path.write_text(
+            "% leading comment\n"
+            "@string{venue = \"NeurIPS\"}\n"
+            "@comment{ignored @article{ghost, title = {ghost}}}\n"
+            "@article{example2025paper,\n"
+            "  title = {Example {Nested {Brace}} title},\n"
+            "  note = \"A quoted {value, with comma}\",\n"
+            "  % comment inside an entry\n"
+            "  year = 2025,\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(self.check(), [])
+
+
+    def test_full_paper_requires_version_and_evidence_locator(self) -> None:
+        self.make_full_paper()
+        errors = "\n".join(self.check())
+        self.assertIn("full-paper requires Version metadata", errors)
+        self.assertIn(
+            "full-paper requires at least one structured Evidence locator", errors
+        )
+
+        self.note.write_text(
+            self.note.read_text(encoding="utf-8").replace(
+                "- Status：", "- Version：v1\n- Status："
+            ),
+            encoding="utf-8",
+        )
+        errors = "\n".join(self.check())
+        self.assertNotIn("requires Version metadata", errors)
+        self.assertIn(
+            "full-paper requires at least one structured Evidence locator", errors
+        )
+
+        self.note.write_text(
+            self.note.read_text(encoding="utf-8").replace(
+                "- Status：", "- Evidence locator：Section 3.2, Table 2\n- Status："
+            ),
+            encoding="utf-8",
+        )
+        self.assertEqual(self.check(), [])
+
+    def test_full_paper_rejects_blank_version_and_unstructured_locator(self) -> None:
+        self.make_full_paper("- Version：  \n- Evidence locator：见原文\n")
+        errors = "\n".join(self.check())
+        self.assertIn("full-paper requires Version metadata", errors)
+        self.assertIn(
+            "full-paper requires at least one structured Evidence locator", errors
+        )
+
+    def test_full_paper_accepts_structured_locator_forms(self) -> None:
+        self.make_full_paper("- Version：v2\n")
+        base = self.note.read_text(encoding="utf-8")
+        for locator in (
+            "Section 3.2",
+            "p. 5",
+            "Table 2",
+            "Figure 4a",
+            "Appendix B",
+            "第 3 节",
+            "图 2",
+        ):
+            with self.subTest(locator=locator):
+                self.note.write_text(
+                    base.replace("- Status：", f"- Evidence locator：{locator}\n- Status："),
+                    encoding="utf-8",
+                )
+                self.assertEqual(self.check(), [])
+
+    def test_skimmed_and_abstract_only_notes_remain_valid_without_version_or_locator(
+        self,
+    ) -> None:
+        original = self.note.read_text(encoding="utf-8")
+        self.assertNotIn("Version", original)
+        self.assertNotIn("Evidence locator", original)
+        self.assertEqual(self.check(), [])
+
+        self.tracker.write_text(
+            self.tracker.read_text(encoding="utf-8").replace(
+                "| skimmed |", "| abstract-only |"
+            ),
+            encoding="utf-8",
+        )
+        self.note.write_text(
+            original.replace("Evidence level：skimmed", "Evidence level：abstract-only"),
+            encoding="utf-8",
+        )
+        self.assertEqual(self.check(), [])
+
+    def test_parse_bibtex_handles_nested_braces_quoted_values_and_comments(self) -> None:
+        bibtex = (
+            "% Leading comment with an @ that is not an entry.\n"
+            "@string{venue = \"NeurIPS\"}\n"
+            "@comment{ignored @article{ghost, title = {ghost}}}\n"
+            "@article{nested-key,\n"
+            "  title = {A {Nested {Title}} with {Braces}, and a comma},\n"
+            "  note = \"A quoted {protected, value} with a comma\",\n"
+            "  % a comment inside the entry with a } brace\n"
+            "  year = 2025,\n"
+            "}\n"
+            "@inproceedings{quoted-key, title = \"Another {Quoted} Title\", year = {2026}}\n"
+        )
+        entries = workflow.parse_bibtex(bibtex)
+        self.assertEqual([entry.key for entry in entries], ["nested-key", "quoted-key"])
+        self.assertEqual(entries[0].entry_type, "article")
+        self.assertEqual(
+            entries[0].fields["title"],
+            "A {Nested {Title}} with {Braces}, and a comma",
+        )
+        self.assertEqual(
+            entries[0].fields["note"], "A quoted {protected, value} with a comma"
+        )
+        self.assertEqual(entries[0].fields["year"], "2025")
+        self.assertEqual(entries[1].fields["title"], "Another {Quoted} Title")
+
+
+    def test_validate_reports_malformed_bibliography_without_crashing(self) -> None:
+        self.bibliography_path.write_text(
+            "@article{broken, title = {never closed\n", encoding="utf-8"
+        )
+        self.assertIn(
+            "references/library.bib: malformed BibTeX",
+            "\n".join(self.check()),
+        )
+
+    def test_validate_reports_invalid_citekey_mapping_json_without_crashing(self) -> None:
+        self.mapping_path.write_text("{not json", encoding="utf-8")
+        self.assertIn(
+            "references/paper-citekeys.json: invalid JSON",
+            "\n".join(self.check()),
+        )
+
+    def test_paper_citekeys_mapping_file_is_required(self) -> None:
+        self.mapping_path.unlink()
+        self.assertIn(
+            "missing required file: references/paper-citekeys.json",
+            "\n".join(workflow.validate()),
+        )
+
+
+class RepositoryCitekeyMappingTest(unittest.TestCase):
+    def test_repository_mapping_matches_tracker_and_bibliography(self) -> None:
+        repository_root = Path(__file__).resolve().parents[1]
+        mapping = json.loads(
+            (repository_root / "references/paper-citekeys.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        tracker_ids = [
+            cells[0]
+            for _, cells in workflow.table_rows(repository_root / "papers.md")
+        ]
+        bibliography_keys = [
+            entry.key
+            for entry in workflow.parse_bibtex(
+                (repository_root / "references/library.bib").read_text(encoding="utf-8")
+            )
+        ]
+        self.assertEqual(len(mapping), 30)
+        self.assertEqual(set(mapping), set(tracker_ids))
+        self.assertEqual(set(mapping.values()), set(bibliography_keys))
+        self.assertEqual(len(mapping), len(set(mapping.values())))
+        self.assertEqual(len(bibliography_keys), len(set(bibliography_keys)))
+        self.assertEqual(len(set(tracker_ids)), len(tracker_ids))
 
 
 if __name__ == "__main__":

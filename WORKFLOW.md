@@ -26,6 +26,10 @@ CAPTURE → REGISTER → READ & NOTE ↔ CONNECT ↔ REVIEW & RETRIEVE
 - `- Version：…` 的版本字段独立于来源身份：v1、v2、v3 仍是同一工作的同一 ID 和唯一主笔记，原始版本与证据定位照常记在该字段与笔记中。
 - 畸形链接或无法识别的 DOI/arXiv 元数据不会使 validate 崩溃；它会以带文件、原值的明确错误报告，不能静默跳过。
 
+### 引用与 citekey 映射
+
+`references/library.bib` 与 `references/paper-citekeys.json` 一起登记：后者是 `{"<paper ID>": "<citekey>"}` 的扁平映射，必须覆盖 `papers.md` 的全部论文 ID，并与 library.bib 的 citekey 一一对应。新增、改名或删除论文时同步映射，不得发明或改写已有 citekey。`workflow.py validate` 用标准库扫描 BibTeX（支持嵌套花括号、引号与注释），空引用库、重复 citekey、映射缺失/重复/孤儿都会失败。
+
 ## Read & Note：阅读与记录
 
 速读可只填 Metadata、TL;DR、Takeaways；精读补 Problem & Contribution、Method、Evidence。重要数字尽量记录数据集、指标、原文版本、页码/图表。分次阅读可逐步补充，无需实验计划、可证伪假设或选题。
@@ -54,6 +58,8 @@ papers.md 是阅读状态唯一权威来源；笔记 Status 是校验镜像，RE
 重读补充原笔记的 Reading History，不建新 ID。transition 把日期、旧值和理由追加到已有 Reading History 章节内、下一条 H2 之前，不越章节、不重建标题；编号或措辞略有不同的 History 标题（如 `## Reading History`）也复用，缺失时才创建一次 `## 6. Reading History (Optional)`。旧记录与其它章节保持原位。
 
 Evidence 独立描述材料核验范围：abstract-only（摘要/元数据）、skimmed（全文关键章节/图表）、full-paper（正文与关键附录，主要数字可定位）。DEEP_READ / skimmed 可以共存：人的完成进度和记录的核验范围不同，不能自动升级 Evidence。
+
+`full-paper` 的主笔记还必须有非空 `- Version：…` Metadata，以及至少一条结构化 `- Evidence locator：<section/page/table/figure>`（例如 `- Evidence locator：§3.2 p.5, Table 2`）。validate 只检查这两项存在与定位形态，不验证定位是否语义支持主张；`skimmed` 与 `abstract-only` 保持原要求，不强制 Version 或 Evidence locator。
 
 ```bash
 python3 .agents/skills/run-agent-paper-workflow/scripts/workflow.py transition MA-001 ARCHIVED --reason "已精读，暂缓后续阅读"
