@@ -12,5 +12,9 @@ description = "Agent Research Literature Engine: local Work catalog and CLI."
 requires-python = ">=3.11"
 dependencies = []
 
+[project.optional-dependencies]
+# T11: PDF parsing stays optional; the base install remains standard-library only.
+pdf = ["PyMuPDF>=1.24,<3"]
+
 [project.scripts]
 arle = "arle.cli:main"
