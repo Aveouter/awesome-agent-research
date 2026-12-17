@@ -16,6 +16,9 @@ dependencies = []
 # T11: PDF parsing stays optional; the base install remains standard-library only.
 # 1.24.3 is the first PyMuPDF release that exposes the top-level `pymupdf` module.
 pdf = ["PyMuPDF>=1.24.3,<3"]
+# T20: the official Python MCP SDK stays optional; the base install stays dependency-free.
+# 1.30.0 is the release verified by the T20 stdio client tests.
+mcp = ["mcp>=1.30,<2"]
 
 [project.scripts]
 arle = "arle.cli:main"
