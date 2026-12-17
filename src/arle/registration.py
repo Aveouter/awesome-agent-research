@@ -1086,7 +1086,8 @@ def apply_proposal(
                 "re-run --dry-run",
             )
         for relative in sorted(proposal.changes):
-            os.replace(temp_paths.pop(relative), repo_path / relative)
+            os.replace(temp_paths[relative], repo_path / relative)
+            temp_paths.pop(relative, None)
             published.append(relative)
         validate_repo(repo_path)
     except Exception as exc:
