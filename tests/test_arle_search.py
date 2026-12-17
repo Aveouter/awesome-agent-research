@@ -535,6 +535,7 @@ class CoreSearchTests(SearchTestBase):
                 ("0001", "0001_initial"),
                 ("0010", "0010_passages"),
                 ("0011", "0011_passage_search"),
+                ("0020", "0020_repo_import"),
             ],
         )
         schema = self.query(
@@ -639,6 +640,7 @@ class MigrationUpgradeTests(unittest.TestCase):
                     ("0001", "0001_initial"),
                     ("0010", "0010_passages"),
                     ("0011", "0011_passage_search"),
+                    ("0020", "0020_repo_import"),
                 ],
             )
             active = {

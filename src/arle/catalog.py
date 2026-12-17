@@ -34,7 +34,11 @@ def search_works(
     query: str,
     limit: int = DEFAULT_SEARCH_LIMIT,
 ) -> tuple[list[Work], int]:
-    """Return matching Works ordered by (title.casefold(), work_id) and the total."""
+    """Return matching Works ordered by (title.casefold(), work_id) and the total.
+
+    T07 extends the T06-matched fields (title, work_id, aliases, repo_paper_id)
+    with the imported citation citekey.  The Work JSON shape is unchanged.
+    """
     if not isinstance(query, str) or not query.strip():
         raise ArleError("invalid_query", "query must be a non-empty string")
     if (
@@ -55,11 +59,25 @@ def search_works(
         aliases[row[0]].append(row[1])
     matches: list[Work] = []
     for row in connection.execute(
-        "SELECT work_id, title, year, repo_paper_id FROM works"
+        "SELECT w.work_id, w.title, w.year, w.repo_paper_id, c.citekey "
+        "FROM works w "
+        "LEFT JOIN work_citations c ON c.work_id = w.work_id"
     ):
-        work_id, title, year, repo_paper_id = row[0], row[1], row[2], row[3]
+        work_id, title, year, repo_paper_id, citekey = (
+            row[0],
+            row[1],
+            row[2],
+            row[3],
+            row[4],
+        )
         work_aliases = aliases.get(work_id, [])
-        haystacks = [title, work_id, repo_paper_id or "", *work_aliases]
+        haystacks = [
+            title,
+            work_id,
+            repo_paper_id or "",
+            citekey or "",
+            *work_aliases,
+        ]
         if any(needle in haystack.casefold() for haystack in haystacks):
             matches.append(
                 Work(
