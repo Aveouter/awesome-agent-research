@@ -5,19 +5,26 @@ no test opens a socket or touches a real research catalog or note.
 """
 from __future__ import annotations
 
+import io
 import json
+import os
+import shutil
 import sys
+import tempfile
 import unittest
 import urllib.error
 import urllib.parse
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
+from arle import cli as arle_cli  # noqa: E402
 from arle.errors import ArleError  # noqa: E402
 from arle.providers import openalex  # noqa: E402
 
@@ -101,6 +108,178 @@ def oa_payload(works, *, count=None):
         "meta": {"count": len(works) if count is None else count, "page": 1, "per_page": 20},
         "results": works,
     }
+
+
+
+def _temporary_directory() -> Path:
+    path = Path(tempfile.gettempdir()) / ("arle-t08-test-" + uuid.uuid4().hex)
+    path.mkdir()
+    return path
+
+
+def run_cli(argv):
+    """Run arle.cli.main in-process and capture its UTF-8 stdout bytes."""
+    buffer = io.BytesIO()
+    wrapper = io.TextIOWrapper(buffer, encoding="utf-8")
+    previous = sys.stdout
+    try:
+        sys.stdout = wrapper
+        code = arle_cli.main(list(argv))
+        wrapper.flush()
+        raw = buffer.getvalue()
+    finally:
+        sys.stdout = previous
+    return code, json.loads(raw.decode("utf-8")), raw
+
+
+class DiscoverCliTests(unittest.TestCase):
+    def test_cli_discover_returns_one_success_envelope_with_candidates(self):
+        transport = FakeTransport(
+            FakeResponse(
+                payload=oa_payload([oa_work("W1", "Alpha Agent Memory", doi="10.1000/alpha")])
+            )
+        )
+        with mock.patch.object(openalex, "default_transport", transport):
+            code, payload, raw = run_cli(
+                ["discover", "--query", " agent memory ", "--limit", "2"]
+            )
+
+        self.assertEqual(code, 0)
+        self.assertEqual(set(payload), {"schema_version", "data", "warnings", "errors"})
+        self.assertEqual(payload["schema_version"], "1.0")
+        self.assertEqual(payload["warnings"], [])
+        self.assertEqual(payload["errors"], [])
+        data = payload["data"]
+        self.assertEqual(data["provider"], "openalex")
+        self.assertEqual(data["query"], "agent memory")
+        self.assertEqual(data["limit"], 2)
+        self.assertEqual(data["filter"], None)
+        self.assertEqual(data["total"], 1)
+        self.assertEqual(len(data["candidates"]), 1)
+        candidate = data["candidates"][0]
+        self.assertEqual(list(candidate), CANDIDATE_FIELDS)
+        self.assertEqual(candidate["source"], "openalex")
+        self.assertEqual(candidate["source_id"], "W1")
+        self.assertEqual(candidate["openalex_id"], "W1")
+        self.assertEqual(candidate["doi"], "10.1000/alpha")
+        self.assertEqual(candidate["query"], "agent memory")
+        self.assertRegex(
+            candidate["retrieved_at"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$"
+        )
+        self.assertEqual(raw.count(b"\n"), 1)
+        self.assertEqual(
+            urllib.parse.parse_qs(
+                urllib.parse.urlsplit(transport.requests[0].full_url).query
+            ),
+            {"search": ["agent memory"], "per_page": ["2"]},
+        )
+
+    def test_cli_discover_defaults_to_20_and_needs_no_database_configuration(self):
+        transport = FakeTransport(FakeResponse(payload=oa_payload([])))
+        env_without_db = {
+            key: value for key, value in os.environ.items() if key != "ARLE_DB"
+        }
+        with mock.patch.dict(os.environ, env_without_db, clear=True):
+            with mock.patch.object(openalex, "default_transport", transport):
+                code, payload, _raw = run_cli(["discover", "--query", "agents"])
+
+        self.assertEqual(code, 0)
+        self.assertEqual(payload["data"]["limit"], 20)
+        self.assertEqual(
+            urllib.parse.parse_qs(
+                urllib.parse.urlsplit(transport.requests[0].full_url).query
+            ),
+            {"search": ["agents"], "per_page": ["20"]},
+        )
+
+    def test_cli_discover_forwards_filter_and_reports_it(self):
+        transport = FakeTransport(FakeResponse(payload=oa_payload([])))
+        with mock.patch.object(openalex, "default_transport", transport):
+            code, payload, _raw = run_cli(
+                [
+                    "discover",
+                    "--query",
+                    "agents",
+                    "--filter",
+                    "publication_year:ge:2020",
+                ]
+            )
+
+        self.assertEqual(code, 0)
+        self.assertEqual(payload["data"]["filter"], "publication_year:ge:2020")
+        self.assertEqual(
+            urllib.parse.parse_qs(
+                urllib.parse.urlsplit(transport.requests[0].full_url).query
+            )["filter"],
+            ["publication_year:ge:2020"],
+        )
+
+    def test_cli_discover_does_not_create_a_database_or_other_files(self):
+        tmp = _temporary_directory()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        db_path = tmp / "arle.sqlite"
+        transport = FakeTransport(FakeResponse(payload=oa_payload([])))
+
+        with mock.patch.object(openalex, "default_transport", transport):
+            code, payload, _raw = run_cli(
+                ["--db", os.fspath(db_path), "discover", "--query", "agents"]
+            )
+
+        self.assertEqual(code, 0)
+        self.assertEqual(payload["data"]["total"], 0)
+        self.assertFalse(db_path.exists())
+        self.assertEqual(list(tmp.iterdir()), [])
+
+    def test_cli_discover_invalid_limit_is_an_error_envelope_without_request(self):
+        transport = FakeTransport(FakeResponse(payload=oa_payload([])))
+        with mock.patch.object(openalex, "default_transport", transport):
+            code, payload, _raw = run_cli(
+                ["discover", "--query", "agents", "--limit", "0"]
+            )
+
+        self.assertEqual(code, 1)
+        self.assertIsNone(payload["data"])
+        self.assertEqual(payload["warnings"], [])
+        self.assertEqual([error["code"] for error in payload["errors"]], ["invalid_limit"])
+        self.assertEqual(transport.requests, [])
+
+    def test_cli_discover_missing_query_and_non_integer_limit_are_usage_errors(self):
+        for argv in (["discover"], ["discover", "--query", "q", "--limit", "nope"]):
+            with self.subTest(argv=argv):
+                code, payload, _raw = run_cli(argv)
+                self.assertEqual(code, 1)
+                self.assertIsNone(payload["data"])
+                self.assertEqual(
+                    [error["code"] for error in payload["errors"]], ["usage_error"]
+                )
+
+    def test_cli_discover_provider_failure_becomes_error_envelope(self):
+        transport = FakeTransport(FakeResponse(400))
+        with mock.patch.object(openalex, "default_transport", transport):
+            code, payload, _raw = run_cli(["discover", "--query", "agents"])
+
+        self.assertEqual(code, 1)
+        self.assertIsNone(payload["data"])
+        self.assertEqual(payload["warnings"], [])
+        self.assertEqual(
+            [error["code"] for error in payload["errors"]], ["openalex_http_error"]
+        )
+        self.assertEqual(len(transport.requests), 1)
+
+    def test_cli_help_lists_discover(self):
+        help_text = arle_cli.build_parser().format_help()
+        self.assertIn("discover", help_text)
+        self.assertNotIn("--api-key", help_text)
+
+    def test_cli_discover_keeps_utf8_non_ascii_titles(self):
+        title = "Agent 记忆 — 检索"
+        transport = FakeTransport(FakeResponse(payload=oa_payload([oa_work("W9", title)])))
+        with mock.patch.object(openalex, "default_transport", transport):
+            code, payload, raw = run_cli(["discover", "--query", "agents"])
+
+        self.assertEqual(code, 0)
+        self.assertEqual(payload["data"]["candidates"][0]["title"], title)
+        self.assertIn(title.encode("utf-8"), raw)
 
 
 class OpenAlexDiscoveryTests(unittest.TestCase):
