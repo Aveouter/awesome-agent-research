@@ -10,6 +10,7 @@ import http.client
 import io
 import json
 import shutil
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -481,3 +482,294 @@ class HttpApiEndpointsTests(HttpApiTestBase):
         self.assertEqual(run_data["artifacts"][0]["content"], package)
         expected = self.run_cli_ok("get-research-run", "--run-id", run_id)
         self.assertEqual(run_payload, expected)
+
+
+class HttpApiErrorAndSecurityTests(HttpApiTestBase):
+    def test_invalid_json_and_non_object_bodies_are_400_envelopes(self):
+        raw_cases = [
+            (b"{", "invalid_json"),
+            (b"", "invalid_json"),
+            (b"[]", "invalid_request"),
+            (b"null", "invalid_request"),
+            (b'{"query":"x","query":"y"}', "invalid_json"),
+            (b'{"query":NaN}', "invalid_json"),
+        ]
+        for raw_body, code in raw_cases:
+            with self.subTest(raw=raw_body):
+                response = self.request(
+                    "POST", "/search-papers", raw_body=raw_body
+                )
+                self.assert_error(response, 400, code)
+
+    def test_validation_errors_use_core_codes_on_400(self):
+        request = self.verification_request()
+        cases = [
+            ("/search-papers", {"query": "   "}, "invalid_query"),
+            ("/search-papers", {}, "invalid_query"),
+            ("/search-papers", {"query": "x", "limit": 0}, "invalid_limit"),
+            ("/search-papers", {"query": "x", "limit": 1001}, "invalid_limit"),
+            ("/search-passages", {"query": "   "}, "invalid_query"),
+            ("/search-passages", {"query": "x", "k": 0}, "invalid_k"),
+            ("/search-passages", {"query": "x", "work_id": 7}, "invalid_work_id"),
+            ("/verify-claim", {"request": {}}, "invalid_verification_request"),
+            ("/verify-claim", {}, "invalid_verification_request"),
+            (
+                "/verify-claim",
+                {"request": request, "max_tokens": 0},
+                "invalid_max_tokens",
+            ),
+            (
+                "/verify-claim",
+                {"request": request, "timeout": 0},
+                "invalid_timeout",
+            ),
+            ("/research", {"question": "   "}, "invalid_question"),
+            ("/research", {"question": "q", "max_papers": 0}, "invalid_max_papers"),
+            ("/research", {"question": "q", "max_papers": True}, "invalid_max_papers"),
+            ("/research", {"question": "q", "max_calls": -1}, "invalid_max_calls"),
+            ("/research", {"question": "q", "max_tokens": 0}, "invalid_max_tokens"),
+            ("/research", {"question": "q", "max_seconds": 0}, "invalid_max_seconds"),
+            ("/research", {"question": "q", "k": 101}, "invalid_k"),
+            ("/research", {"question": "q", "call_timeout": 0}, "invalid_timeout"),
+        ]
+        for path, body, code in cases:
+            with self.subTest(path=path, body=body):
+                response = self.request("POST", path, body)
+                self.assert_error(response, 400, code)
+
+    def test_no_path_db_provider_or_external_input_is_accepted(self):
+        request = self.verification_request()
+        cases = [
+            ("/search-papers", {"query": "x", "db": "/tmp/evil.sqlite"}),
+            ("/search-papers", {"query": "x", "path": "/etc/passwd"}),
+            ("/search-passages", {"query": "x", "input": "/etc/passwd"}),
+            ("/search-passages", {"query": "x", "file": "README.md"}),
+            ("/verify-claim", {"request": request, "input": "/etc/passwd"}),
+            (
+                "/verify-claim",
+                {"request": request, "provider": "openai-compatible"},
+            ),
+            ("/verify-claim", {"request": request, "model": "x"}),
+            ("/research", {"question": "q", "external": True}),
+            ("/research", {"question": "q", "provider": "openai-compatible"}),
+            ("/research", {"question": "q", "db": "/tmp/evil.sqlite"}),
+            ("/research", {"question": "q", "model": "x"}),
+        ]
+        before = self.db.read_bytes()
+        for path, body in cases:
+            with self.subTest(path=path, body=body):
+                response = self.request("POST", path, body)
+                self.assert_error(response, 400, "invalid_request")
+        self.assertEqual(self.db.read_bytes(), before)
+
+        response = self.request(
+            "POST", "/search-papers?db=/tmp/evil.sqlite", {"query": "synthetic"}
+        )
+        self.assert_error(response, 400, "invalid_request")
+        response = self.request("GET", "/openapi.json?path=/etc/passwd")
+        self.assert_error(response, 400, "invalid_request")
+
+    def test_unknown_routes_and_unknown_runs_are_404_envelopes(self):
+        self.assert_error(self.request("GET", "/no-such-route"), 404, "not_found")
+        self.assert_error(
+            self.request("POST", "/no-such-route", {"query": "x"}),
+            404,
+            "not_found",
+        )
+        self.assert_error(self.request("GET", "/runs/"), 404, "not_found")
+        self.assert_error(self.request("GET", "/runs/a/b"), 404, "not_found")
+        self.assert_error(
+            self.request("GET", "/runs/does-not-exist"), 404, "research_run_not_found"
+        )
+
+    def test_path_traversal_attempts_are_404_and_never_read_files(self):
+        attempts = [
+            "/runs/../../etc/passwd",
+            "/runs/..%2F..%2Fetc%2Fpasswd",
+            "/runs/%2e%2e%2f%2e%2e%2fetc%2fpasswd",
+            "/runs/..%5C..%5Cwindows%5Cwin.ini",
+            "/runs/C:%5CWindows%5Cwin.ini",
+            "/runs/%2e%2e",
+            "/runs/%2F",
+            "/runs/%00",
+            "/../src/arle/api/http.py",
+            "/%2e%2e/README.md",
+        ]
+        for path in attempts:
+            with self.subTest(path=path):
+                status, payload, _headers, raw = self.request("GET", path)
+                self.assertIn(status, {400, 404}, raw.decode("utf-8"))
+                self.assertEqual(list(payload), ENVELOPE_KEYS)
+                self.assertIsNone(payload["data"])
+                self.assertTrue(payload["errors"])
+                self.assertNotIn(b"def _make_openapi", raw)
+                self.assertNotIn(b"root:", raw)
+                self.assertNotIn(b"extensions", raw)
+
+    def test_body_size_limit_is_exactly_one_mebibyte(self):
+        prefix = b'{"query":"'
+        suffix = b'"}'
+        padding = MAX_BODY_BYTES - len(prefix) - len(suffix)
+        exact = prefix + (b"a" * padding) + suffix
+        self.assertEqual(len(exact), MAX_BODY_BYTES)
+        status, payload, _headers, raw = self.request(
+            "POST", "/search-papers", raw_body=exact
+        )
+        self.assert_success(status, payload, raw)
+        self.assertEqual(payload["data"]["total"], 0)
+
+        too_large = prefix + (b"a" * (padding + 1)) + suffix
+        self.assertEqual(len(too_large), MAX_BODY_BYTES + 1)
+        response = self.request("POST", "/search-papers", raw_body=too_large)
+        self.assert_error(response, 413, "payload_too_large")
+        # The 413 closes the connection but leaves the loopback server usable.
+        status, payload, _headers, raw = self.request(
+            "POST", "/search-papers", {"query": "synthetic"}
+        )
+        self.assert_success(status, payload, raw)
+
+    def test_larger_oversized_bodies_also_receive_413(self):
+        for size in (2 * MAX_BODY_BYTES, 4 * MAX_BODY_BYTES):
+            with self.subTest(size=size):
+                response = self.request(
+                    "POST", "/search-papers", raw_body=b"x" * size
+                )
+                self.assert_error(response, 413, "payload_too_large")
+        status, payload, _headers, raw = self.request(
+            "POST", "/search-papers", {"query": "synthetic"}
+        )
+        self.assert_success(status, payload, raw)
+
+    def test_concurrent_write_endpoints_are_serialized_and_both_persist(self):
+        body = {
+            "question": RESEARCH_QUESTION,
+            "max_papers": 1,
+            "max_calls": 0,
+            "max_seconds": 10,
+            "k": 1,
+            "call_timeout": 5,
+        }
+
+        def once(unused):
+            return self.request("POST", "/research", body)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            responses = list(pool.map(once, range(2)))
+        run_ids = []
+        for status, payload, _headers, raw in responses:
+            self.assert_success(status, payload, raw)
+            self.assertEqual(payload["data"]["execution"]["usage"]["calls"], 0)
+            run_ids.append(payload["data"]["run_id"])
+        self.assertEqual(len(set(run_ids)), 2)
+        connection = sqlite3.connect(str(self.db))
+        try:
+            count = connection.execute("SELECT COUNT(*) FROM research_runs").fetchone()[0]
+        finally:
+            connection.close()
+        self.assertEqual(count, 2)
+
+    def test_wrong_method_is_405_with_allow_header(self):
+        for method, path, allow in [
+            ("GET", "/search-papers", "POST"),
+            ("POST", "/openapi.json", "GET"),
+            ("POST", "/runs/anything", "GET"),
+            ("PUT", "/search-passages", "POST"),
+            ("DELETE", "/research", "POST"),
+        ]:
+            with self.subTest(method=method, path=path):
+                response = self.request(
+                    method, path, {"query": "x"} if method != "GET" else UNSET
+                )
+                self.assert_error(response, 405, "method_not_allowed")
+                self.assertEqual(response[2]["Allow"], allow)
+
+    def test_verify_claim_unknown_work_is_404(self):
+        request = self.verification_request()
+        request["work_id"] = "missing-work"
+        response = self.request("POST", "/verify-claim", {"request": request})
+        self.assert_error(response, 404, "work_not_found")
+
+    def test_internal_failures_still_use_the_t06_error_envelope(self):
+        with mock.patch(
+            "arle.api.http.search_works",
+            side_effect=sqlite3.OperationalError("simulated ledger failure"),
+        ):
+            response = self.request("POST", "/search-papers", {"query": "x"})
+        self.assert_error(response, 500, "database_error")
+
+        with mock.patch(
+            "arle.api.http.search_works", side_effect=RuntimeError("simulated bug")
+        ):
+            response = self.request("POST", "/search-papers", {"query": "x"})
+        payload = self.assert_error(response, 500, "internal_error")
+        self.assertIn("RuntimeError", payload["errors"][0]["message"])
+
+    def test_non_loopback_bind_is_rejected_unless_explicitly_allowed(self):
+        self.assertEqual(self.server.server_address[0], "127.0.0.1")
+        for host in ("0.0.0.0", "192.0.2.10", "example.com", ""):
+            with self.subTest(host=host):
+                with self.assertRaises(ArleError) as caught:
+                    create_server(str(self.db), host=host, port=0)
+                self.assertEqual(caught.exception.code, "invalid_host")
+        with self.assertRaises(ArleError) as caught:
+            create_server(str(self.db), host="127.0.0.1", port=70000)
+        self.assertEqual(caught.exception.code, "invalid_port")
+
+        probe = create_server(str(self.db), port=0)
+        try:
+            self.assertEqual(probe.server_address[0], "127.0.0.1")
+        finally:
+            probe.server_close()
+
+        code, payload, _raw = _run_cli(
+            [
+                "--db",
+                str(self.db),
+                "serve-http",
+                "--host",
+                "0.0.0.0",
+                "--port",
+                "0",
+            ]
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(payload["errors"][0]["code"], "invalid_host")
+        parser = arle_cli.build_parser()
+        args = parser.parse_args(
+            [
+                "--db",
+                str(self.db),
+                "serve-http",
+                "--host",
+                "0.0.0.0",
+                "--allow-non-loopback",
+            ]
+        )
+        self.assertTrue(args.allow_non_loopback)
+
+    def test_concurrent_requests_use_independent_connections_and_clean_shutdown(self):
+        def one(index):
+            if index % 3 == 0:
+                return self.request(
+                    "POST", "/search-papers", {"query": "synthetic", "limit": 5}
+                )
+            if index % 3 == 1:
+                return self.request(
+                    "POST", "/search-passages", {"query": "accuracy", "k": 2}
+                )
+            return self.request("GET", "/openapi.json")
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(one, range(16)))
+        for index, (status, payload, _headers, raw) in enumerate(results):
+            self.assertEqual(status, 200, raw.decode("utf-8"))
+            if index % 3 != 2:
+                self.assertEqual(payload["errors"], [])
+                self.assertEqual(payload["schema_version"], "1.0")
+        # Every request finished before shutdown; shutdown() returns and the
+        # serve_forever thread joins, proving no listener/thread was leaked.
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=10)
+        self.assertFalse(self.thread.is_alive())
+        self.assertEqual(self.server.socket.fileno(), -1)
