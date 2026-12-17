@@ -37,7 +37,7 @@ REQUIRED_FILES = {
     "references/library.bib",
     "templates/paper-note.md",
 }
-PAPER_ID_PATTERN = re.compile(r"^(?:MA|CL|MC|X)-\d{3}$")
+PAPER_ID_PATTERN = re.compile(r"^(?:MA|CL|MC|X|LS|RA)-\d{3}$")
 MARKDOWN_LINK_PATTERN = re.compile(r"(?<!!)\[[^\]]+\]\(([^)]+)\)")
 NOTE_LINK_PATTERN = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
 

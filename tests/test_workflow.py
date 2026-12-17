@@ -181,6 +181,27 @@ class WorkflowTest(unittest.TestCase):
             self.assertEqual(workflow.transition("MA-001", "DEEP_READ", None), 0)
             self.assertEqual(workflow.transition("MA-001", "SKIMMED", None), 1)
 
+    def test_ls_and_ra_id_families_are_accepted(self) -> None:
+        tracker = self.tracker.read_text(encoding="utf-8")
+        note = self.note.read_text(encoding="utf-8")
+        for prefix in ("LS", "RA"):
+            with self.subTest(prefix=prefix):
+                paper_id = f"{prefix}-001"
+                self.tracker.write_text(tracker.replace("MA-001", paper_id), encoding="utf-8")
+                self.note.write_text(note.replace("MA-001", paper_id), encoding="utf-8")
+                self.assertEqual(self.check(), [])
+
+    def test_unknown_id_family_is_rejected(self) -> None:
+        self.tracker.write_text(
+            self.tracker.read_text(encoding="utf-8").replace("MA-001", "ZZ-001"),
+            encoding="utf-8",
+        )
+        self.note.write_text(
+            self.note.read_text(encoding="utf-8").replace("MA-001", "ZZ-001"),
+            encoding="utf-8",
+        )
+        self.assertTrue(any("invalid paper ID" in error for error in self.check()))
+
 
 if __name__ == "__main__":
     unittest.main()
