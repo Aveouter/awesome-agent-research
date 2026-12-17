@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import uuid
 from pathlib import Path
@@ -136,7 +137,7 @@ class ExtractTestBase(unittest.TestCase):
             "--question",
             question,
             "--work-id",
-            work_id or self.work_id,
+            self.work_id if work_id is None else work_id,
         ]
         argv.extend(str(item) for item in extra)
         with mock.patch(
@@ -607,6 +608,217 @@ class ExtractValidationTests(ExtractTestBase):
             payload["data"]["claims"][0]["assessment"], "unverified"
         )
         self.assertEqual(payload["data"]["claims"][0]["evidence_ids"], [p1])
+
+
+class SlowFakeProvider(FakeJsonProvider):
+    def generate_json(self, prompt, schema, limits):
+        time.sleep(0.05)
+        return super().generate_json(prompt, schema, limits)
+
+
+class ExtractBudgetAndInputTests(ExtractTestBase):
+    def prompt_data(self, prompt):
+        body = prompt.split(DATA_START, 1)[1].split(DATA_END, 1)[0].strip()
+        return json.loads(body)
+
+    def test_work_without_matching_passages_is_no_passages_without_provider_call(self):
+        provider = FakeJsonProvider([])
+        code, payload, _raw = self.run_extract(provider)
+        self.assertEqual(code, 1)
+        self.assertIsNone(payload["data"])
+        self.assertEqual([item["code"] for item in payload["errors"]], ["no_passages"])
+        self.assertEqual(provider.calls, [])
+
+        self.ingest()
+        provider = FakeJsonProvider([])
+        code, payload, _raw = self.run_extract(provider, question="zzzzunmatchedterm")
+        self.assertEqual(code, 1)
+        self.assertEqual([item["code"] for item in payload["errors"]], ["no_passages"])
+        self.assertEqual(provider.calls, [])
+
+    def test_unknown_work_and_blank_inputs_are_stable_errors(self):
+        self.ingest()
+        provider = FakeJsonProvider([])
+        code, payload, _raw = self.run_extract(
+            provider, work_id="00000000-0000-0000-0000-000000000000"
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual([item["code"] for item in payload["errors"]], ["work_not_found"])
+        self.assertEqual(provider.calls, [])
+
+        provider = FakeJsonProvider([])
+        code, payload, _raw = self.run_extract(provider, question="   ")
+        self.assertEqual(code, 1)
+        self.assertEqual([item["code"] for item in payload["errors"]], ["invalid_question"])
+        self.assertEqual(provider.calls, [])
+
+        provider = FakeJsonProvider([])
+        code, payload, _raw = self.run_extract(provider, work_id="   ")
+        self.assertEqual(code, 1)
+        self.assertEqual([item["code"] for item in payload["errors"]], ["invalid_work_id"])
+        self.assertEqual(provider.calls, [])
+
+    def test_invalid_budget_values_are_errors_without_provider_calls(self):
+        self.ingest()
+        cases = [
+            (("--k", "0"), "invalid_k"),
+            (("--k", "101"), "invalid_k"),
+            (("--max-tokens", "0"), "invalid_max_tokens"),
+            (("--max-tokens", "-5"), "invalid_max_tokens"),
+            (("--timeout", "0"), "invalid_timeout"),
+            (("--timeout", "-0.1"), "invalid_timeout"),
+            (("--timeout", "nan"), "invalid_timeout"),
+            (("--timeout", "inf"), "invalid_timeout"),
+            (("--max-calls", "-1"), "invalid_max_calls"),
+        ]
+        for args, expected in cases:
+            with self.subTest(args=args):
+                provider = FakeJsonProvider([])
+                code, payload, _raw = self.run_extract(provider, *args)
+                self.assertEqual(code, 1)
+                self.assertIsNone(payload["data"])
+                self.assertEqual(
+                    [item["code"] for item in payload["errors"]], [expected]
+                )
+                self.assertEqual(provider.calls, [])
+
+    def test_non_numeric_budget_arguments_are_usage_errors(self):
+        self.ingest()
+        for option in ("--k", "--max-tokens", "--timeout", "--max-calls"):
+            with self.subTest(option=option):
+                provider = FakeJsonProvider([])
+                code, payload, _raw = self.run_extract(provider, option, "not-a-number")
+                self.assertEqual(code, 1)
+                self.assertIsNone(payload["data"])
+                self.assertEqual(
+                    [item["code"] for item in payload["errors"]], ["usage_error"]
+                )
+                self.assertEqual(provider.calls, [])
+
+    def test_zero_call_budget_exhausts_before_the_provider_is_called(self):
+        self.ingest()
+        provider = FakeJsonProvider([])
+        code, payload, _raw = self.run_extract(provider, "--max-calls", "0")
+        self.assertEqual(code, 1)
+        self.assertIsNone(payload["data"])
+        self.assertEqual(
+            [item["code"] for item in payload["errors"]], ["budget_exhausted"]
+        )
+        self.assertEqual(provider.calls, [])
+
+    def test_token_budget_exhausts_before_a_prompt_that_does_not_fit(self):
+        self.ingest()
+        provider = FakeJsonProvider([])
+        code, payload, _raw = self.run_extract(provider, "--max-tokens", "1")
+        self.assertEqual(code, 1)
+        self.assertIsNone(payload["data"])
+        self.assertEqual(
+            [item["code"] for item in payload["errors"]], ["budget_exhausted"]
+        )
+        self.assertEqual(provider.calls, [])
+
+    def test_token_budget_rejects_a_response_that_pushes_the_total_over_limit(self):
+        ingested = self.ingest()
+        p1 = ingested["passages"][0]["passage_id"]
+        provider = FakeJsonProvider([self.extract_claim_payload(p1)])
+        code, payload, _raw = self.run_extract(provider, "--max-tokens", "100000")
+        self.assertEqual(code, 0)
+        prompt_tokens = payload["data"]["usage"]["prompt_tokens"]
+        self.assertEqual(
+            provider.calls[0].limits.max_tokens, 100000 - prompt_tokens
+        )
+
+        provider = FakeJsonProvider(["x" * (prompt_tokens + 50)])
+        code, payload, _raw = self.run_extract(
+            provider, "--max-tokens", str(prompt_tokens + 1)
+        )
+        self.assertEqual(code, 1)
+        self.assertIsNone(payload["data"])
+        self.assertEqual(
+            [item["code"] for item in payload["errors"]], ["budget_exhausted"]
+        )
+        self.assertEqual(len(provider.calls), 1)
+
+    def test_k_budget_limits_passages_in_the_prompt_and_evidence(self):
+        html = (
+            "<h1>A</h1>\n<p>synthetic alpha.</p>\n"
+            "<h2>B</h2>\n<p>synthetic beta.</p>\n"
+            "<h2>C</h2>\n<p>synthetic gamma.</p>\n"
+        )
+        ingested = self.ingest(html, name="many.html")
+        passage_ids = {item["passage_id"] for item in ingested["passages"]}
+        self.assertEqual(len(passage_ids), 3)
+        provider = FakeJsonProvider([{"claims": []}])
+        code, payload, _raw = self.run_extract(
+            provider, "--k", "1", question="synthetic"
+        )
+        self.assertEqual(code, 0)
+        data = payload["data"]
+        self.assertEqual(data["k"], 1)
+        self.assertEqual(data["total"], 3)
+        self.assertEqual(len(data["evidence"]), 1)
+        selected = data["evidence"][0]["passage_id"]
+        prompt_data = self.prompt_data(provider.calls[0].prompt)
+        self.assertEqual(len(prompt_data["passages"]), 1)
+        self.assertEqual(prompt_data["passages"][0]["passage_id"], selected)
+        for other in passage_ids - {selected}:
+            self.assertNotIn(other, provider.calls[0].prompt)
+
+    def test_timeout_and_call_limits_reach_the_provider(self):
+        self.ingest()
+        provider = FakeJsonProvider([{"claims": []}])
+        code, payload, _raw = self.run_extract(
+            provider,
+            "--timeout",
+            "2.5",
+            "--max-calls",
+            "2",
+            "--max-tokens",
+            "50000",
+            "--k",
+            "2",
+        )
+        self.assertEqual(code, 0)
+        data = payload["data"]
+        self.assertEqual(
+            data["budgets"],
+            {
+                "k": 2,
+                "max_tokens": 50000,
+                "timeout_seconds": 2.5,
+                "max_calls": 2,
+            },
+        )
+        self.assertEqual(data["usage"]["calls"], 1)
+        call = provider.calls[0]
+        self.assertEqual(call.limits.timeout_seconds, 2.5)
+        self.assertEqual(call.limits.max_calls, 2)
+        self.assertEqual(
+            call.limits.max_tokens, 50000 - data["usage"]["prompt_tokens"]
+        )
+
+    def test_provider_exception_and_timeout_become_stable_errors(self):
+        p1 = self.ingest()["passages"][0]["passage_id"]
+        provider = FakeJsonProvider([RuntimeError("synthetic provider failure")])
+        code, payload, _raw = self.run_extract(provider)
+        self.assertEqual(code, 1)
+        self.assertEqual([item["code"] for item in payload["errors"]], ["provider_error"])
+
+        provider = FakeJsonProvider([TimeoutError("synthetic timeout")])
+        code, payload, _raw = self.run_extract(provider)
+        self.assertEqual(code, 1)
+        self.assertEqual(
+            [item["code"] for item in payload["errors"]], ["provider_timeout"]
+        )
+
+        provider = SlowFakeProvider([self.extract_claim_payload(p1)])
+        code, payload, _raw = self.run_extract(provider, "--timeout", "0.01")
+        self.assertEqual(code, 1)
+        self.assertIsNone(payload["data"])
+        self.assertEqual(
+            [item["code"] for item in payload["errors"]], ["provider_timeout"]
+        )
+        self.assertEqual(len(provider.calls), 1)
 
 
 if __name__ == "__main__":
