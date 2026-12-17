@@ -1158,4 +1158,3 @@ def run_registration(
         return proposal.to_data(applied=False)
     apply_proposal(repo, proposal, expected_revision or "")
     return proposal.to_data(applied=True)
-
