@@ -25,6 +25,8 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from arle import cli as arle_cli  # noqa: E402
+from arle.errors import ArleError  # noqa: E402
+from arle.providers import generation  # noqa: E402
 from arle.providers.generation import (  # noqa: E402
     DATA_END,
     DATA_START,
@@ -819,6 +821,182 @@ class ExtractBudgetAndInputTests(ExtractTestBase):
             [item["code"] for item in payload["errors"]], ["provider_timeout"]
         )
         self.assertEqual(len(provider.calls), 1)
+
+
+class _FakeHTTPResponse:
+    def __init__(self, status=200, *, payload=None, body=None, headers=None):
+        self.status = status
+        self.headers = headers or {}
+        if body is None:
+            body = json.dumps({} if payload is None else payload).encode("utf-8")
+        self._body = body
+        self.closed = False
+
+    def read(self):
+        return self._body
+
+    def close(self):
+        self.closed = True
+
+
+class _FakeTransport:
+    def __init__(self, *responses):
+        self.responses = list(responses)
+        self.requests = []
+        self.timeouts = []
+
+    def __call__(self, request, timeout=None):
+        self.requests.append(request)
+        self.timeouts.append(timeout)
+        if len(self.responses) > 1:
+            response = self.responses.pop(0)
+        else:
+            response = self.responses[0]
+        if isinstance(response, BaseException):
+            raise response
+        return response
+
+
+def _chat_payload(content):
+    return {"choices": [{"message": {"role": "assistant", "content": content}}]}
+
+
+class ExtractOpenAIProviderTests(ExtractTestBase):
+    SECRET = "sk-synthetic-not-a-real-key"
+    BASE_URL = "https://api.example.invalid/v1"
+
+    def full_environ(self):
+        return {
+            "ARLE_OPENAI_BASE_URL": self.BASE_URL,
+            "ARLE_OPENAI_API_KEY": self.SECRET,
+            "ARLE_OPENAI_MODEL": "synthetic-model",
+        }
+
+    def test_openai_compatible_provider_builds_strict_https_chat_completions_request(self):
+        from arle.analysis.extract import EXTRACTION_SCHEMA
+
+        content = json.dumps({"claims": []})
+        transport = _FakeTransport(
+            _FakeHTTPResponse(payload=_chat_payload(content))
+        )
+        provider = generation.build_provider(
+            "openai-compatible",
+            environ=self.full_environ(),
+            transport=transport,
+        )
+        self.assertEqual(provider.name, "openai-compatible")
+        limits = generation.GenerationLimits(
+            max_tokens=777, timeout_seconds=4.5, max_calls=1
+        )
+        result = provider.generate_json("PROMPT TEXT", EXTRACTION_SCHEMA, limits)
+        self.assertEqual(result, content)
+
+        request = transport.requests[0]
+        self.assertEqual(request.full_url, self.BASE_URL + "/chat/completions")
+        self.assertEqual(request.get_method(), "POST")
+        headers = {key.lower(): value for key, value in request.header_items()}
+        self.assertEqual(headers.get("authorization"), "Bearer " + self.SECRET)
+        self.assertEqual(headers.get("content-type"), "application/json")
+        body = json.loads(request.data.decode("utf-8"))
+        self.assertEqual(body["model"], "synthetic-model")
+        self.assertEqual(body["messages"], [{"role": "user", "content": "PROMPT TEXT"}])
+        self.assertEqual(body["max_tokens"], 777)
+        response_format = body["response_format"]
+        self.assertEqual(response_format["type"], "json_schema")
+        self.assertIs(response_format["json_schema"]["strict"], True)
+        self.assertEqual(
+            response_format["json_schema"]["schema"], EXTRACTION_SCHEMA
+        )
+        self.assertEqual(transport.timeouts, [4.5])
+
+    def test_build_provider_requires_env_https_url_and_known_name(self):
+        for missing in (
+            "ARLE_OPENAI_BASE_URL",
+            "ARLE_OPENAI_API_KEY",
+            "ARLE_OPENAI_MODEL",
+        ):
+            with self.subTest(missing=missing):
+                environ = self.full_environ()
+                del environ[missing]
+                with self.assertRaises(ArleError) as raised:
+                    generation.build_provider(
+                        "openai-compatible", environ=environ, transport=_FakeTransport()
+                    )
+                self.assertEqual(raised.exception.code, "provider_not_configured")
+                self.assertIn(missing, raised.exception.message)
+
+        http_environ = self.full_environ()
+        http_environ["ARLE_OPENAI_BASE_URL"] = "http://api.example.invalid/v1"
+        with self.assertRaises(ArleError) as raised:
+            generation.build_provider(
+                "openai-compatible", environ=http_environ, transport=_FakeTransport()
+            )
+        self.assertEqual(raised.exception.code, "invalid_provider_url")
+
+        with self.assertRaises(ArleError) as raised:
+            generation.build_provider("no-such-provider")
+        self.assertEqual(raised.exception.code, "invalid_provider")
+
+    def test_openai_compatible_provider_maps_http_timeout_and_malformed_responses(self):
+        limits = generation.GenerationLimits(
+            max_tokens=100, timeout_seconds=1.0, max_calls=1
+        )
+
+        def error_code(response):
+            transport = _FakeTransport(response)
+            provider = generation.build_provider(
+                "openai-compatible",
+                environ=self.full_environ(),
+                transport=transport,
+            )
+            with self.assertRaises(ArleError) as raised:
+                provider.generate_json("PROMPT", {"type": "object"}, limits)
+            return raised.exception
+
+        error = error_code(_FakeHTTPResponse(status=401))
+        self.assertEqual(error.code, "provider_error")
+        self.assertNotIn(self.SECRET, error.message)
+
+        error = error_code(TimeoutError("synthetic timeout"))
+        self.assertEqual(error.code, "provider_timeout")
+
+        error = error_code(_FakeHTTPResponse(payload={"choices": []}))
+        self.assertEqual(error.code, "provider_invalid_response")
+
+        error = error_code(_FakeHTTPResponse(body=b"not json"))
+        self.assertEqual(error.code, "provider_invalid_response")
+
+    def test_cli_extract_uses_openai_compatible_provider_when_explicitly_selected(self):
+        p1 = self.ingest()["passages"][0]["passage_id"]
+        content = json.dumps(self.extract_claim_payload(p1))
+        transport = _FakeTransport(
+            _FakeHTTPResponse(payload=_chat_payload(content))
+        )
+        argv = [
+            "--db",
+            os.fspath(self.db),
+            "extract",
+            "--question",
+            QUESTION,
+            "--work-id",
+            self.work_id,
+            "--provider",
+            "openai-compatible",
+            "--model",
+            "override-model",
+        ]
+        with mock.patch.dict(os.environ, self.full_environ()), mock.patch.object(
+            generation, "default_transport", transport
+        ):
+            code, payload, raw = run_cli(argv)
+
+        self.assertEqual(code, 0, msg=raw.decode("utf-8"))
+        self.assertEqual(payload["data"]["provider"], "openai-compatible")
+        self.assertEqual(payload["data"]["claims"][0]["assessment"], "unverified")
+        self.assertEqual(len(transport.requests), 1)
+        body = json.loads(transport.requests[0].data.decode("utf-8"))
+        self.assertEqual(body["model"], "override-model")
+        self.assertNotIn(self.SECRET.encode("utf-8"), raw)
 
 
 if __name__ == "__main__":
