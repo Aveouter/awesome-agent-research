@@ -16,6 +16,16 @@ CAPTURE → REGISTER → READ & NOTE ↔ CONNECT ↔ REVIEW & RETRIEVE
 
 先检查 papers.md、notes/ 和 references/library.bib 的标题、DOI/arXiv ID 和链接。同论文不同版本沿用原 ID 和笔记。确认无重复才分配下一个未使用 ID（MA/CL/MC/X/LS/RA-###），复制 templates/paper-note.md，登记总表与引用。默认 TO_READ / abstract-only，实际核验更多材料再记录 Evidence。inbox 标注登记 ID，保留来源；ID 不复用。
 
+### 来源身份与跨版本去重
+
+`workflow.py validate` 读取每条主笔记的 `Paper` 链接及显式 Metadata（`- DOI：…`、`- arXiv：…` 或 `- arXiv ID：…`），把可验证的来源标识组成身份集合；两条笔记的身份集合有交集即报 `duplicate paper source`。只按明确标识判重，不因标题相似或跨站路径相似而猜合并；没有显式 DOI/arXiv 关系的出版页与 arXiv 页保持不同身份。需要把它关联到已有工作时，在笔记中写明对应的 DOI 或 arXiv 元数据。
+
+- arXiv 的 `abs`/`pdf`/`html` 链接，`arxiv.org`/`www.arxiv.org`/`export.arxiv.org`，`vN` 版本后缀、`.pdf`、fragment、尾斜线及 host 大小写，统一归一为 `arxiv:<id>`。
+- bare DOI、`doi.org`/`dx.doi.org` URL 和大小写差异统一归一为 `doi:<小写 DOI>`。
+- 其他链接统一为 https，host 小写，去掉 fragment 与尾斜线并保留 query；不凭跨站路径猜合并。
+- `- Version：…` 的版本字段独立于来源身份：v1、v2、v3 仍是同一工作的同一 ID 和唯一主笔记，原始版本与证据定位照常记在该字段与笔记中。
+- 畸形链接或无法识别的 DOI/arXiv 元数据不会使 validate 崩溃；它会以带文件、原值的明确错误报告，不能静默跳过。
+
 ## Read & Note：阅读与记录
 
 速读可只填 Metadata、TL;DR、Takeaways；精读补 Problem & Contribution、Method、Evidence。重要数字尽量记录数据集、指标、原文版本、页码/图表。分次阅读可逐步补充，无需实验计划、可证伪假设或选题。

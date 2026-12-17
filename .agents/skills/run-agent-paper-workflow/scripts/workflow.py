@@ -12,7 +12,7 @@ import tempfile
 from collections import Counter
 from datetime import date
 from pathlib import Path
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 
 ROOT = Path(__file__).resolve().parents[4]
@@ -53,6 +53,25 @@ PREVIOUS_STATUS_VALUE_PATTERN = re.compile(
 HISTORY_HEADING_PATTERN = re.compile(
     r"^##\s+(?:[0-9]+[.)、]\s*)?(?:Reading\s+History|阅读历史)(?:\s|$|[（(])",
     re.IGNORECASE,
+)
+ARXIV_HOSTS = frozenset({"arxiv.org", "www.arxiv.org", "export.arxiv.org"})
+DOI_HOSTS = frozenset({"doi.org", "dx.doi.org", "www.doi.org"})
+DOI_PATTERN = re.compile(r"^10\.\d{4,9}/\S+$")
+ARXIV_ID_PATTERN = r"(?:\d{4}\.\d{4,5}|[a-z-]+(?:\.[a-z]{2})?/\d{7})"
+ARXIV_BARE_ID_PATTERN = re.compile(
+    rf"^({ARXIV_ID_PATTERN})(?:v\d+)?(?:\.pdf)?$", re.IGNORECASE
+)
+ARXIV_PAPER_PATH_PATTERN = re.compile(
+    rf"^/(?:abs|pdf|html)/({ARXIV_ID_PATTERN})(?:v\d+)?(?:\.pdf)?/?$",
+    re.IGNORECASE,
+)
+DOI_METADATA_PATTERN = re.compile(r"^- DOI[：:]\s*(.+?)\s*$", re.MULTILINE)
+ARXIV_METADATA_PATTERN = re.compile(
+    r"^- arXiv(?:\s+ID)?[：:]\s*(.+?)\s*$", re.MULTILINE | re.IGNORECASE
+)
+METADATA_IDENTITY_PATTERNS = (
+    ("DOI", DOI_METADATA_PATTERN, "doi:", "a DOI"),
+    ("arXiv", ARXIV_METADATA_PATTERN, "arxiv:", "an arXiv identifier"),
 )
 
 # Local runtime, cache, and attachment directories are never part of the validated snapshot.
@@ -101,6 +120,86 @@ def _resolve_paths(root: Path | None = None, tracker: Path | None = None) -> tup
     )
 
 
+def _doi_identity(identifier: str) -> str:
+    candidate = identifier.strip().strip("<>").strip()
+    if candidate.casefold().startswith("doi:"):
+        candidate = candidate.split(":", 1)[1].strip()
+    candidate = candidate.rstrip("/")
+    if not DOI_PATTERN.fullmatch(candidate):
+        raise ValueError(f"not a recognized DOI: {identifier!r}")
+    return "doi:" + candidate.casefold()
+
+
+def _arxiv_identity(identifier: str) -> str:
+    candidate = identifier.strip()
+    if candidate.casefold().startswith("arxiv:"):
+        candidate = candidate.split(":", 1)[1].strip()
+    match = ARXIV_BARE_ID_PATTERN.fullmatch(candidate)
+    if not match:
+        raise ValueError(f"not a recognized arXiv identifier: {identifier!r}")
+    return "arxiv:" + match.group(1).lower()
+
+
+def normalize_source(source: str) -> str:
+    """Return a canonical identity for a paper source URL or identifier."""
+    if not isinstance(source, str):
+        raise ValueError("source must be text")
+    value = source.strip().strip("<>").strip()
+    if not value:
+        raise ValueError("empty source")
+    if value.casefold().startswith("doi:"):
+        return _doi_identity(value)
+    if DOI_PATTERN.fullmatch(value.rstrip("/")):
+        return _doi_identity(value)
+    if value.casefold().startswith("arxiv:"):
+        return _arxiv_identity(value)
+    if ARXIV_BARE_ID_PATTERN.fullmatch(value):
+        return _arxiv_identity(value)
+    if any(character.isspace() for character in value):
+        raise ValueError("URL must not contain whitespace")
+    try:
+        url = urlsplit(value)
+        host = (url.hostname or "").lower().rstrip(".")
+        port = url.port
+    except ValueError as error:
+        raise ValueError(f"malformed URL: {error}") from error
+    if url.scheme.lower() not in {"http", "https"} or not host:
+        raise ValueError("source must be an HTTP(S) URL, a DOI, or an arXiv identifier")
+    if host in ARXIV_HOSTS:
+        match = ARXIV_PAPER_PATH_PATTERN.fullmatch(url.path)
+        if not match:
+            raise ValueError(f"not a recognized arXiv paper path: {url.path!r}")
+        return "arxiv:" + match.group(1).lower()
+    if host in DOI_HOSTS:
+        return _doi_identity(unquote(url.path.lstrip("/")))
+    netloc = host if port is None else f"{host}:{port}"
+    return urlunsplit(("https", netloc, url.path.rstrip("/"), url.query, ""))
+
+
+def _metadata_source_identities(
+    content: str, relative_path: Path, errors: list[str]
+) -> set[str]:
+    identities: set[str] = set()
+    for label, pattern, prefix, expected in METADATA_IDENTITY_PATTERNS:
+        for match in pattern.finditer(content):
+            raw_value = match.group(1).strip()
+            try:
+                identity = normalize_source(raw_value)
+            except ValueError as error:
+                errors.append(
+                    f"{relative_path}: invalid {label} metadata {raw_value!r}: {error}"
+                )
+                continue
+            if not identity.startswith(prefix):
+                errors.append(
+                    f"{relative_path}: invalid {label} metadata {raw_value!r}: "
+                    f"expected {expected}"
+                )
+                continue
+            identities.add(identity)
+    return identities
+
+
 def table_rows(tracker: Path | None = None) -> list[tuple[int, list[str]]]:
     tracker = TRACKER if tracker is None else tracker
     rows: list[tuple[int, list[str]]] = []
@@ -126,7 +225,7 @@ def validate(root: Path | None = None, tracker: Path | None = None) -> list[str]
 
     tracker_rows: dict[str, tuple[str, str, Path]] = {}
     titles: set[str] = set()
-    sources: set[str] = set()
+    sources: dict[str, str] = {}
     note_paths: set[Path] = set()
     for line_number, cells in table_rows(tracker):
         if len(cells) != 8:
@@ -217,21 +316,26 @@ def validate(root: Path | None = None, tracker: Path | None = None) -> list[str]
                 errors.append(
                     f"{relative_path}: Previous reading status is only valid while Status is ARCHIVED"
                 )
-        source_match = re.search(r"^- Paper：\s*(https?://\S+)", content, re.MULTILINE)
-        if source_match:
-            url = urlsplit(source_match.group(1))
-            path = url.path.rstrip("/")
-            if url.hostname in {"arxiv.org", "www.arxiv.org", "export.arxiv.org"}:
-                path = re.sub(r"^/(abs|pdf)/", "/abs/", path)
-                path = re.sub(r"(?:v\d+)?(?:\.pdf)?$", "", path)
-                source = "arxiv.org" + path
-            else:
-                source = urlunsplit(("https", url.netloc.lower(), path, url.query, ""))
-            if source in sources:
-                errors.append(f"{relative_path}: duplicate paper source {source}")
-            sources.add(source)
+        source_match = re.search(r"^- Paper[：:]\s*(.+?)\s*$", content, re.MULTILINE)
+        identities = _metadata_source_identities(content, relative_path, errors)
         if not source_match:
             errors.append(f"{relative_path}: Paper must use an HTTP(S) source URL")
+        else:
+            raw_source = source_match.group(1).strip()
+            try:
+                identities.add(normalize_source(raw_source))
+            except ValueError as error:
+                errors.append(
+                    f"{relative_path}: invalid Paper URL {raw_source!r}: {error}"
+                )
+        for identity in sorted(identities):
+            if identity in sources:
+                errors.append(
+                    f"{relative_path}: duplicate paper source {identity} "
+                    f"(also used by {sources[identity]})"
+                )
+            else:
+                sources[identity] = paper_id
 
     for paper_id in sorted(set(tracker_rows) - note_ids):
         errors.append(f"papers.md: {paper_id} has no canonical note under notes/")
