@@ -18,8 +18,8 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Install optional PDF parsing dependency
-        run: python3 -m pip install -e ".[pdf]"
+      - name: Install optional PDF parsing and MCP dependencies
+        run: python3 -m pip install -e ".[pdf,mcp]"
 
       - name: Validate structure and metadata
         run: python3 .agents/skills/run-agent-paper-workflow/scripts/workflow.py validate
