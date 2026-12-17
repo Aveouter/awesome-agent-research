@@ -537,6 +537,27 @@ class McpWorkflowTests(unittest.TestCase):
         self.assertEqual(envelope["errors"], [])
         self.assertEqual(envelope["data"]["execution"]["provider"]["extraction"], "fake")
 
+    def test_huge_json_integer_timeouts_return_structured_invalid_errors(self):
+        claim = self.extract()["claims"][0]
+        request = self.verification_request(claim)
+        huge = 10 ** 400
+        cases = [
+            (
+                "extract",
+                {"question": QUESTION, "work_id": self.work_id, "timeout": huge},
+                "invalid_timeout",
+            ),
+            ("verify_claim", {"request": request, "timeout": huge}, "invalid_timeout"),
+            ("research", {"question": QUESTION, "max_seconds": huge}, "invalid_max_seconds"),
+            ("research", {"question": QUESTION, "call_timeout": huge}, "invalid_timeout"),
+        ]
+        for name, arguments, code in cases:
+            with self.subTest(tool=name, code=code):
+                envelope = self.call(name, arguments)
+                self.assertEqual(envelope["schema_version"], "1.0")
+                self.assertIsNone(envelope["data"])
+                self.assertEqual(envelope["errors"][0]["code"], code)
+
 
 def _run_cli(argv):
     """Run arle.cli.main in-process and capture its UTF-8 stdout envelope."""
@@ -697,6 +718,17 @@ class McpStdioClientTests(unittest.TestCase):
         self.assertTrue(invalid.isError)
         self.assertEqual(
             invalid.structuredContent["errors"][0]["code"], "invalid_limit"
+        )
+
+        huge_integer = await session.call_tool(
+            "extract",
+            {"question": QUESTION, "work_id": self.work_id, "timeout": 10 ** 400},
+        )
+        self.assertTrue(huge_integer.isError)
+        self.assertIsNotNone(huge_integer.structuredContent)
+        self.assertEqual(huge_integer.structuredContent["schema_version"], "1.0")
+        self.assertEqual(
+            huge_integer.structuredContent["errors"][0]["code"], "invalid_timeout"
         )
 
         research = await session.call_tool("research", {"question": QUESTION})

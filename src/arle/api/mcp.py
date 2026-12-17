@@ -19,6 +19,7 @@ import json
 import math
 import re
 import sqlite3
+import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
@@ -578,11 +579,14 @@ def _matches_type(value: object, type_name: str) -> bool:
     if type_name == "integer":
         return isinstance(value, int) and not isinstance(value, bool)
     if type_name == "number":
-        return (
-            isinstance(value, (int, float))
-            and not isinstance(value, bool)
-            and math.isfinite(float(value))
-        )
+        # JSON integers are arbitrary precision, so never coerce them through
+        # float here (10**400 would raise OverflowError and escape validation).
+        # Finite floats are accepted; non-finite floats are not JSON numbers.
+        if isinstance(value, bool):
+            return False
+        if isinstance(value, int):
+            return True
+        return isinstance(value, float) and math.isfinite(value)
     if type_name == "null":
         return value is None
     return False
@@ -658,6 +662,16 @@ def _validate_value(
         if "exclusiveMaximum" in schema and value >= schema["exclusiveMaximum"]:
             errors.append(
                 (code, f"{path}: must be less than {schema['exclusiveMaximum']}")
+            )
+        if isinstance(value, float):
+            if not math.isfinite(value):
+                errors.append((code, f"{path}: must be a finite number"))
+        elif abs(value) > sys.float_info.max:
+            # The core numeric limits convert timeouts/budgets to IEEE-754
+            # floats.  Compare as integers here so an out-of-range JSON integer
+            # becomes a structured invalid value instead of an OverflowError.
+            errors.append(
+                (code, f"{path}: number magnitude exceeds the finite float range")
             )
 
 
@@ -925,7 +939,14 @@ def call_tool(
         return _error_envelope(
             "invalid_arguments", "arguments must be a JSON object of named parameters."
         )
-    errors = _argument_errors(definition, arguments)
+    try:
+        errors = _argument_errors(definition, arguments)
+    except Exception as exc:  # noqa: BLE001 - validation must stay structured
+        return _error_envelope(
+            "invalid_arguments",
+            f"Could not validate arguments for tool {name!r}: "
+            f"{type(exc).__name__}: {exc}",
+        )
     if errors:
         diagnostics = [{"code": code, "message": message} for code, message in errors]
         from ..envelope import CommandResult

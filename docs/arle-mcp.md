@@ -49,7 +49,9 @@ python -m arle serve-mcp --help         # 普通 argparse help；不启动 serve
 - 参数不是对象、顶层未知字段、缺 required 字段、类型/范围/enum 不符：`errors[0].code = "invalid_arguments"`。
 - schema 字段带 `x-arle-error-code` 元数据，沿用对应核心契约的稳定码（如 `limit: 0` → `invalid_limit`，
   `k: 101` → `invalid_k`，`style: "apa"` → `invalid_style`，`max_papers: 101` → `invalid_max_papers`，
-  `request` 形状不对 → `invalid_verification_request`）。
+  `request` 形状不对 → `invalid_verification_request`）。超出 IEEE-754 有限 float 范围的 JSON 整数
+  （如 `timeout: 10**400`）不做有损 `float()` 强转；仍返回结构化 `invalid_timeout` / `invalid_max_seconds`
+  （对应字段错误码），不会让 `OverflowError` 变成 text-only MCP error。
 - 未知 tool：结构化 `unknown_tool` envelope（不是 JSON-RPC protocol error），消息列出可用 tool。
 - core 抛出的 `ArleError` 保留原 code（如 `invalid_query`、`work_not_found`、`claim_not_found`、
   `evidence_not_found`、`research_run_not_found`、`budget_exhausted`、`provider_timeout`）。
