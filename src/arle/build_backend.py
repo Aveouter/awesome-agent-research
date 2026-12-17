@@ -10,6 +10,7 @@ import base64
 import hashlib
 import io
 import tarfile
+import tomllib
 import zipfile
 from pathlib import Path
 
@@ -21,13 +22,29 @@ SDIST_NAME = f"{NAME}-{VERSION}.tar.gz"
 ROOT = Path(__file__).resolve().parents[2]
 SRC = ROOT / "src"
 
-METADATA = "\n".join([
-    "Metadata-Version: 2.1",
-    f"Name: {NAME}",
-    f"Version: {VERSION}",
-    "Summary: Agent Research Literature Engine: local Work catalog and CLI.",
-    "Requires-Python: >=3.11",
-]) + "\n"
+
+def _project_metadata() -> str:
+    """Derive core metadata, including optional extras, from pyproject.toml."""
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))[
+        "project"
+    ]
+    lines = [
+        "Metadata-Version: 2.1",
+        f"Name: {project['name']}",
+        f"Version: {project['version']}",
+        f"Summary: {project['description']}",
+        f"Requires-Python: {project['requires-python']}",
+    ]
+    for requirement in project.get("dependencies", []):
+        lines.append(f"Requires-Dist: {requirement}")
+    for extra, requirements in project.get("optional-dependencies", {}).items():
+        lines.append(f"Provides-Extra: {extra}")
+        for requirement in requirements:
+            lines.append(f'Requires-Dist: {requirement}; extra == "{extra}"')
+    return "\n".join(lines) + "\n"
+
+
+METADATA = _project_metadata()
 
 WHEEL_METADATA = "\n".join([
     "Wheel-Version: 1.0",
