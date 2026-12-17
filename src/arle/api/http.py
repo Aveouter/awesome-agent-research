@@ -23,7 +23,7 @@ from ..analysis.verify import (
     RELATIONS,
     VerificationLimits,
     build_verifier_provider,
-    validate_verification_request,
+    verify_claim,
 )
 from ..catalog import DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT, search_works
 from ..db import resolve_database_path, use_database
@@ -867,9 +867,24 @@ class ArleRequestHandler(BaseHTTPRequestHandler):
             if handler_name == "openapi":
                 self._send_bytes(200, _OPENAPI_BYTES)
                 return
-            if handler_name == "search-papers":
+            if handler_name == "run":
+                self._get_run(run_id)
+                return
+            if handler_name in {
+                "search-papers",
+                "search-passages",
+                "verify-claim",
+                "research",
+            }:
                 payload = self._read_json_object()
-                self._post_search_papers(payload)
+                if handler_name == "search-papers":
+                    self._post_search_papers(payload)
+                elif handler_name == "search-passages":
+                    self._post_search_passages(payload)
+                elif handler_name == "verify-claim":
+                    self._post_verify_claim(payload)
+                else:
+                    self._post_research(payload)
                 return
             raise HttpError(404, "not_found", "No API route matches this path.")
         except HttpError as exc:
@@ -913,6 +928,101 @@ class ArleRequestHandler(BaseHTTPRequestHandler):
             "total": total,
             "works": [work.to_dict() for work in works],
         }
+        self._send_envelope(200, success(data))
+
+    def _post_search_passages(self, payload: dict) -> None:
+        _reject_unknown_fields(
+            payload, frozenset({"query", "k", "work_id", "section"})
+        )
+        with use_database(self.server.db_path) as connection:
+            outcome = search_passages(
+                connection,
+                payload.get("query"),
+                k=payload.get("k", DEFAULT_K),
+                work_id=payload.get("work_id"),
+                section=payload.get("section"),
+            )
+        self._send_envelope(200, success(outcome.to_dict()))
+
+    def _post_verify_claim(self, payload: dict) -> None:
+        _reject_unknown_fields(payload, frozenset({"request", "max_tokens", "timeout"}))
+        limits = VerificationLimits(
+            timeout_seconds=payload.get("timeout", VERIFY_DEFAULT_TIMEOUT),
+            max_tokens=payload.get("max_tokens", VERIFY_DEFAULT_MAX_TOKENS),
+        )
+        factory = self.server.verification_provider_factory
+        provider = factory() if factory is not None else build_verifier_provider("fake")
+        with self.server.write_lock:
+            with use_database(self.server.db_path) as connection:
+                outcome = verify_claim(
+                    connection,
+                    payload.get("request"),
+                    provider=provider,
+                    limits=limits,
+                )
+        self._send_envelope(200, success(outcome.data, warnings=list(outcome.warnings)))
+
+    def _post_research(self, payload: dict) -> None:
+        _reject_unknown_fields(
+            payload,
+            frozenset(
+                {
+                    "question",
+                    "max_papers",
+                    "max_calls",
+                    "max_tokens",
+                    "max_seconds",
+                    "k",
+                    "call_timeout",
+                }
+            ),
+        )
+        limits = ResearchLimits(
+            max_papers=payload.get("max_papers", DEFAULT_MAX_PAPERS),
+            max_calls=payload.get("max_calls", DEFAULT_MAX_CALLS),
+            max_tokens=payload.get("max_tokens", RESEARCH_DEFAULT_MAX_TOKENS),
+            max_seconds=payload.get("max_seconds", DEFAULT_MAX_SECONDS),
+            k=payload.get("k", DEFAULT_K),
+            call_timeout_seconds=payload.get("call_timeout", DEFAULT_CALL_TIMEOUT_SECONDS),
+        )
+        extraction_factory = self.server.extraction_provider_factory
+        verification_factory = self.server.verification_provider_factory
+        extraction_provider = (
+            extraction_factory() if extraction_factory is not None else build_provider("fake")
+        )
+        verification_provider = (
+            verification_factory()
+            if verification_factory is not None
+            else build_verifier_provider("fake")
+        )
+        with self.server.write_lock:
+            with use_database(self.server.db_path) as connection:
+                outcome = run_research(
+                    connection,
+                    payload.get("question"),
+                    limits=limits,
+                    extraction_provider=extraction_provider,
+                    verification_provider=verification_provider,
+                    external=False,
+                )
+        self._send_envelope(
+            200, success(outcome.package, warnings=list(outcome.warnings))
+        )
+
+    def _get_run(self, raw_run_id: str) -> None:
+        try:
+            run_id = unquote(raw_run_id, errors="strict")
+        except UnicodeDecodeError:
+            raise HttpError(404, "not_found", "No API route matches this path.") from None
+        if (
+            not run_id
+            or run_id.strip() != run_id
+            or run_id in {".", ".."}
+            or any(character in run_id for character in ("/", "\\", "\x00"))
+        ):
+            raise HttpError(404, "not_found", "No API route matches this path.")
+        with use_database(self.server.db_path) as connection:
+            data = get_research_run(connection, run_id)
         self._send_envelope(200, success(data))
 
     def do_GET(self):
