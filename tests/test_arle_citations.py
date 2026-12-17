@@ -943,9 +943,25 @@ class CitationCliTests(unittest.TestCase):
         self.assertEqual(data["limit"], 2)
         self.assertEqual(data["total"], 2)
         self.assertFalse(data["truncated"])
-        self.assertEqual(data["edges"], [edge("W100", "W201"), edge("W100", "W202")])
+        self.assertEqual(
+            [
+                (
+                    item["from_work_external_id"],
+                    item["to_work_external_id"],
+                    item["relation"],
+                    item["provider"],
+                )
+                for item in data["edges"]
+            ],
+            [
+                ("W100", "W201", "cites", "openalex"),
+                ("W100", "W202", "cites", "openalex"),
+            ],
+        )
+        self.assertRegex(data["retrieved_at"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
         for item in data["edges"]:
             self.assertEqual(list(item), EDGE_FIELDS)
+            self.assertEqual(item["retrieved_at"], data["retrieved_at"])
         self.assertEqual(raw.count(b"\n"), 1)
 
     def test_cli_citation_neighbors_defaults_to_both_and_needs_no_database(self):
