@@ -1,0 +1,16 @@
+[build-system]
+# ARLE ships a tiny stdlib-only PEP 517 backend so editable installs work
+# offline without downloading setuptools or any other build dependency.
+requires = []
+build-backend = "arle.build_backend"
+backend-path = ["src"]
+
+[project]
+name = "arle"
+version = "0.1.0"
+description = "Agent Research Literature Engine: local Work catalog and CLI."
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+arle = "arle.cli:main"
