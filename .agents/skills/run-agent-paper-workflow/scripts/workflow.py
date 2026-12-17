@@ -23,15 +23,16 @@ LEGACY_STATUSES = {"DROPPED", "REPRODUCING", "REPRODUCED"}
 EVIDENCE_LEVELS = {"abstract-only", "skimmed", "full-paper"}
 LEGACY_EVIDENCE_LEVELS = {"reproduced"}
 # Status and evidence tokens derived from the validator sets; README may not copy them per paper.
+# ASCII-only boundaries catch tokens glued to CJK text, which Python's Unicode \b would miss.
 README_DYNAMIC_STATE_PATTERN = re.compile(
-    r"\b(?:"
+    r"(?<![A-Za-z0-9_])(?:"
     + "|".join(
         re.escape(value)
         for value in sorted(
             STATUSES | LEGACY_STATUSES | EVIDENCE_LEVELS | LEGACY_EVIDENCE_LEVELS
         )
     )
-    + r")\b"
+    + r")(?![A-Za-z0-9_])"
 )
 
 TRANSITIONS = {

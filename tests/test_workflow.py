@@ -401,6 +401,34 @@ class WorkflowTest(unittest.TestCase):
                 )
                 self.assertTrue(any("per-paper status" in e for e in self.check()))
 
+    def test_readme_rejects_status_copied_next_to_chinese_text(self):
+        examples = (
+            "MA-001的阅读状态是DEEP_READ。",
+            "MA-001的状态为DEEP_READ",
+            "MA-001 已DEEP_READ",
+            "MA-001 DEEP_READ状态",
+            "MA-001 证据级别full-paper",
+        )
+        for example in examples:
+            with self.subTest(example=example):
+                (self.root / "README.md").write_text(example + "\n", encoding="utf-8")
+                self.assertTrue(any("per-paper status" in e for e in self.check()))
+
+    def test_readme_rejects_chinese_adjacent_status_for_each_id_family(self):
+        for prefix in ("MA", "CL", "MC", "X", "LS", "RA"):
+            with self.subTest(prefix=prefix):
+                (self.root / "README.md").write_text(
+                    f"{prefix}-001的阅读状态是DEEP_READ。\n", encoding="utf-8"
+                )
+                self.assertTrue(any("per-paper status" in e for e in self.check()))
+
+    def test_readme_allows_chinese_text_explaining_status_without_paper_id(self):
+        (self.root / "README.md").write_text(
+            "状态说明：已读写作DEEP_READ，未读写作TO_READ，核验写作full-paper。\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(self.check(), [])
+
     def test_legacy_warns_and_never_silently_migrates(self):
         for p in [self.tracker, self.note]:
             p.write_text(p.read_text(encoding="utf-8").replace("TO_READ", "REPRODUCED"), encoding="utf-8")
