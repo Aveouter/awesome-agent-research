@@ -704,6 +704,7 @@ class EvidenceStateTests(CompareTestBase):
                 "SELECT fields FROM claims WHERE claim_id = ?", (ambiguous["claim_id"],)
             ).fetchone()[0]
             fields = json.loads(stored)
+            fields[0]["name"] = "score_a"
             fields.append(
                 {
                     "name": "secondary_score",
