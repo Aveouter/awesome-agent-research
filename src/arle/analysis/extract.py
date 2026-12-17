@@ -8,6 +8,7 @@ included in the prompt only inside explicit data sentinels.
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -265,33 +266,225 @@ def build_extraction_prompt(
     )
 
 
-def _parse_provider_payload(raw: str) -> list[ExtractedClaim]:
-    try:
-        payload = json.loads(raw)
-    except (TypeError, ValueError) as exc:
-        raise ArleError("invalid_provider_json", f"Provider returned invalid JSON: {exc}") from None
-    if not isinstance(payload, dict) or not isinstance(payload.get("claims"), list):
-        raise ArleError("invalid_extraction", "Provider response must be an object with a claims array")
-    claims: list[ExtractedClaim] = []
-    for item in payload["claims"]:
-        if not isinstance(item, dict):
-            raise ArleError("invalid_extraction", "Each claim must be a JSON object")
-        try:
-            claims.append(
-                ExtractedClaim(
-                    claim_id=item["claim_id"],
-                    kind=item["kind"],
-                    proposition=item["proposition"],
-                    scope=item["scope"],
-                    fields=tuple(item["fields"]),
-                    evidence_ids=tuple(item["evidence_ids"]),
-                    assessment=ASSESSMENT,
-                )
-            )
-        except (KeyError, TypeError) as exc:
-            raise ArleError("invalid_extraction", f"Claim is missing required fields: {exc}") from None
-    return claims
+def _invalid(message: str) -> ArleError:
+    return ArleError("invalid_extraction", message)
 
+
+def _require_exact_keys(value: object, required: tuple[str, ...], where: str) -> dict:
+    if not isinstance(value, dict):
+        raise _invalid(f"{where} must be a JSON object")
+    keys = set(value)
+    wanted = set(required)
+    missing = sorted(wanted - keys)
+    extra = sorted(keys - wanted)
+    if missing:
+        raise _invalid(f"{where} is missing required key(s): {', '.join(missing)}")
+    if extra:
+        raise _invalid(f"{where} has unexpected key(s): {', '.join(extra)}")
+    return value
+
+
+def _required_text(value: object, where: str, *, max_length: int) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise _invalid(f"{where} must be a non-empty string")
+    if len(value) > max_length:
+        raise _invalid(f"{where} exceeds {max_length} characters")
+    return value
+
+
+def _optional_scope_text(value: object, where: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise _invalid(f"{where} must be a non-empty string or null")
+    if len(value) > 1000:
+        raise _invalid(f"{where} exceeds 1000 characters")
+    return value
+
+
+def _validate_evidence_ids(
+    value: object,
+    where: str,
+    allowed_ids: set[str],
+    *,
+    allow_empty: bool,
+) -> tuple[str, ...]:
+    if not isinstance(value, list):
+        raise _invalid(f"{where} must be an array of passage ids")
+    if not value and not allow_empty:
+        raise ArleError(
+            "missing_evidence", f"{where} must contain at least one passage id"
+        )
+    seen: set[str] = set()
+    for evidence_id in value:
+        if not isinstance(evidence_id, str) or not evidence_id.strip():
+            raise _invalid(f"{where} must contain non-empty passage id strings")
+        if evidence_id in seen:
+            raise _invalid(f"{where} contains duplicate passage id {evidence_id!r}")
+        seen.add(evidence_id)
+        if evidence_id not in allowed_ids:
+            raise ArleError(
+                "unknown_evidence_id",
+                f"{where} references passage id {evidence_id!r}, "
+                "which was not supplied to the provider",
+            )
+    return tuple(value)
+
+
+def _validate_field_value(value: object, where: str) -> object:
+    if isinstance(value, str):
+        if len(value) > 1000:
+            raise _invalid(f"{where} string exceeds 1000 characters")
+        return value
+    if value is None or isinstance(value, (bool, int, float)):
+        if isinstance(value, float) and not math.isfinite(value):
+            raise _invalid(f"{where} must be a finite JSON scalar")
+        return value
+    raise _invalid(f"{where} must be a JSON string, number, boolean or null")
+
+
+def _claim_from_payload(
+    item: object,
+    *,
+    allowed_ids: set[str],
+    text_by_id: dict[str, str],
+    seen_claim_ids: set[str],
+) -> ExtractedClaim:
+    claim = _require_exact_keys(item, CLAIM_FIELDS, "claim")
+    claim_id = _required_text(claim["claim_id"], "claim_id", max_length=200)
+    if claim_id in seen_claim_ids:
+        raise _invalid(f"duplicate claim_id {claim_id!r}")
+    seen_claim_ids.add(claim_id)
+
+    kind = claim["kind"]
+    if not isinstance(kind, str) or kind not in CLAIM_KINDS:
+        raise _invalid(
+            f"claim {claim_id!r} kind must be one of: {', '.join(CLAIM_KINDS)}"
+        )
+    proposition = _required_text(
+        claim["proposition"], f"claim {claim_id!r} proposition", max_length=4000
+    )
+
+    scope_input = _require_exact_keys(
+        claim["scope"], SCOPE_FIELDS, f"claim {claim_id!r} scope"
+    )
+    scope = {
+        name: _optional_scope_text(scope_input[name], f"claim {claim_id!r} scope.{name}")
+        for name in SCOPE_FIELDS
+    }
+
+    evidence_ids = _validate_evidence_ids(
+        claim["evidence_ids"],
+        f"claim {claim_id!r} evidence_ids",
+        allowed_ids,
+        allow_empty=False,
+    )
+
+    fields_input = claim["fields"]
+    if not isinstance(fields_input, list):
+        raise _invalid(f"claim {claim_id!r} fields must be an array")
+    fields: list[dict[str, object]] = []
+    evidence_set = set(evidence_ids)
+    for index, raw_field in enumerate(fields_input):
+        where = f"claim {claim_id!r} field {index}"
+        field = _require_exact_keys(
+            raw_field, ("name", "value", "evidence_ids", "status"), where
+        )
+        name = _required_text(field["name"], f"{where} name", max_length=200)
+        status = field["status"]
+        if not isinstance(status, str) or status not in FIELD_STATUSES:
+            raise _invalid(
+                f"{where} status must be one of: {', '.join(FIELD_STATUSES)}"
+            )
+        value = _validate_field_value(field["value"], f"{where} value")
+        field_ids = _validate_evidence_ids(
+            field["evidence_ids"],
+            f"{where} evidence_ids",
+            allowed_ids,
+            allow_empty=status == "not_reported",
+        )
+        if not set(field_ids).issubset(evidence_set):
+            raise _invalid(
+                f"{where} evidence_ids must be a subset of the claim evidence_ids"
+            )
+        if status == "not_reported":
+            if value is not None or field_ids:
+                raise _invalid(
+                    f"{where} status not_reported requires value null and evidence_ids []"
+                )
+        elif status == "reported":
+            if value is None:
+                raise _invalid(f"{where} status reported requires a non-null value")
+        # ambiguous keeps any scalar value but already required evidence above.
+        fields.append(
+            {
+                "name": name,
+                "value": value,
+                "evidence_ids": list(field_ids),
+                "status": status,
+            }
+        )
+
+    unit = scope["unit"]
+    if unit is not None:
+        needle = " ".join(unit.split()).casefold()
+        grounded = any(
+            needle in " ".join(text_by_id[evidence_id].split()).casefold()
+            for evidence_id in evidence_ids
+        )
+        if not grounded:
+            raise ArleError(
+                "ungrounded_unit",
+                f"claim {claim_id!r} scope.unit {unit!r} does not occur verbatim "
+                "in its evidence passages; use null instead of guessing a unit",
+            )
+
+    assessment = claim["assessment"]
+    if not isinstance(assessment, str):
+        raise _invalid(f"claim {claim_id!r} assessment must be a string")
+    return ExtractedClaim(
+        claim_id=claim_id,
+        kind=kind,
+        proposition=proposition,
+        scope=scope,
+        fields=tuple(fields),
+        evidence_ids=evidence_ids,
+        assessment=ASSESSMENT,
+    )
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"invalid JSON constant {value}")
+
+
+def _parse_provider_payload(
+    raw: str,
+    *,
+    allowed_ids: set[str],
+    text_by_id: dict[str, str],
+) -> list[ExtractedClaim]:
+    try:
+        payload = json.loads(raw, parse_constant=_reject_json_constant)
+    except (TypeError, ValueError) as exc:
+        raise ArleError(
+            "invalid_provider_json", f"Provider returned invalid JSON: {exc}"
+        ) from None
+    response = _require_exact_keys(payload, ("claims",), "response")
+    claims_input = response["claims"]
+    if not isinstance(claims_input, list):
+        raise _invalid("response claims must be an array")
+    seen_claim_ids: set[str] = set()
+    claims: list[ExtractedClaim] = []
+    for item in claims_input:
+        claims.append(
+            _claim_from_payload(
+                item,
+                allowed_ids=allowed_ids,
+                text_by_id=text_by_id,
+                seen_claim_ids=seen_claim_ids,
+            )
+        )
+    return claims
 
 def _retrieve_passages(connection: sqlite3.Connection, question: str, work_id: str, k: int):
     search = search_passages(connection, question, k=k, work_id=work_id)
@@ -333,7 +526,10 @@ def extract_claims(
     )
     raw = provider.generate_json(prompt, EXTRACTION_SCHEMA, provider_limits)
     response_tokens = estimate_tokens(raw)
-    claims = _parse_provider_payload(raw)
+    text_by_id = {passage.passage_id: passage.text for passage in passages}
+    claims = _parse_provider_payload(
+        raw, allowed_ids=set(text_by_id), text_by_id=text_by_id
+    )
     budgets = {
         "k": limits.k,
         "max_tokens": limits.max_tokens,
