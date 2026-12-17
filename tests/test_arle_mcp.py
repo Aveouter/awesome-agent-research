@@ -682,12 +682,15 @@ class McpStdioClientTests(unittest.TestCase):
             env=_server_environment(),
             cwd=str(ROOT),
         )
-        errlog = io.StringIO()
-        async with stdio_client(params, errlog=errlog) as (read_stream, write_stream):
-            async with ClientSession(read_stream, write_stream) as session:
-                await session.initialize()
-                await self._exercise_client_session(session)
-        self.assertNotIn("Traceback", errlog.getvalue())
+        # anyio.open_process forwards stderr to subprocess, which needs a real
+        # OS file descriptor; io.StringIO has no fileno() on Linux.
+        errlog_path = self.tmp / "stdio-stderr.log"
+        with errlog_path.open("w", encoding="utf-8") as errlog:
+            async with stdio_client(params, errlog=errlog) as (read_stream, write_stream):
+                async with ClientSession(read_stream, write_stream) as session:
+                    await session.initialize()
+                    await self._exercise_client_session(session)
+        self.assertNotIn("Traceback", errlog_path.read_text(encoding="utf-8"))
 
     async def _exercise_client_session(self, session):
         listed = await session.list_tools()
