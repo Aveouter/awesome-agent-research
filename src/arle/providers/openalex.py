@@ -17,6 +17,9 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
+from ..catalog import canonical_alias
+from ..errors import ArleError
+
 PROVIDER = "openalex"
 API_URL = "https://api.openalex.org/works"
 DEFAULT_LIMIT = 20
@@ -104,6 +107,33 @@ def _build_url(query: str, limit: int, filter_value: str | None) -> str:
     return API_URL + "?" + urllib.parse.urlencode(params)
 
 
+def _validate_query(query: object) -> str:
+    if not isinstance(query, str) or not query.strip():
+        raise ArleError("invalid_query", "query must be a non-empty string")
+    return query.strip()
+
+
+def _validate_limit(limit: object) -> int:
+    if (
+        isinstance(limit, bool)
+        or not isinstance(limit, int)
+        or not 1 <= limit <= MAX_LIMIT
+    ):
+        raise ArleError(
+            "invalid_limit",
+            f"limit must be an integer between 1 and {MAX_LIMIT}",
+        )
+    return limit
+
+
+def _validate_filter(filter_value: object) -> str | None:
+    if filter_value is None:
+        return None
+    if not isinstance(filter_value, str) or not filter_value.strip():
+        raise ArleError("invalid_filter", "filter must be a non-empty string")
+    return filter_value.strip()
+
+
 def _normalise_openalex_id(raw: object) -> str:
     if not isinstance(raw, str) or not raw.strip():
         raise ValueError("OpenAlex work is missing an id")
@@ -166,6 +196,26 @@ def _candidate_from_work(
     )
 
 
+def _candidate_alias_keys(candidate: WorkCandidate) -> list[str]:
+    keys = [canonical_alias("openalex:" + candidate.openalex_id)]
+    if candidate.doi:
+        keys.append(canonical_alias("doi:" + candidate.doi))
+    return keys
+
+
+def _dedupe_candidates(candidates: list[WorkCandidate]) -> list[WorkCandidate]:
+    """Drop later candidates sharing a canonical alias; keep first-seen rank."""
+    seen: set[str] = set()
+    kept: list[WorkCandidate] = []
+    for candidate in candidates:
+        keys = _candidate_alias_keys(candidate)
+        if any(key in seen for key in keys):
+            continue
+        seen.update(keys)
+        kept.append(candidate)
+    return kept
+
+
 def discover_works(
     query: str,
     *,
@@ -176,9 +226,11 @@ def discover_works(
     now: Clock | None = None,
 ) -> DiscoveryResult:
     """Discover OpenAlex works and return candidates without registering them."""
-    query_text = query.strip()
+    query_text = _validate_query(query)
+    validated_limit = _validate_limit(limit)
+    filter_text = _validate_filter(filter)
     transport = transport or default_transport
-    url = _build_url(query_text, limit, filter)
+    url = _build_url(query_text, validated_limit, filter_text)
     request = urllib.request.Request(url, method="GET")
     request.add_header("Accept", "application/json")
     response = transport(request, timeout=timeout)
@@ -195,6 +247,7 @@ def discover_works(
         _candidate_from_work(work, query=query_text, retrieved_at=retrieved_at)
         for work in results
     ]
+    candidates = _dedupe_candidates(candidates)
     meta = payload.get("meta") if isinstance(payload, dict) else None
     upstream_total = meta.get("count") if isinstance(meta, dict) else None
     if isinstance(upstream_total, bool) or not isinstance(upstream_total, int):
@@ -202,8 +255,8 @@ def discover_works(
     return DiscoveryResult(
         provider=PROVIDER,
         query=query_text,
-        limit=limit,
-        filter=filter,
+        limit=validated_limit,
+        filter=filter_text,
         retrieved_at=retrieved_at,
         total=len(candidates),
         upstream_total=upstream_total,

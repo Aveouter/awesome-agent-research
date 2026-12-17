@@ -206,6 +206,136 @@ class OpenAlexDiscoveryTests(unittest.TestCase):
         self.assertEqual(result.to_dict()["upstream_total"], 0)
         self.assertEqual(result.to_dict()["candidates"], [])
 
+    def test_filter_query_parameter_is_forwarded_when_given(self):
+        transport = FakeTransport(FakeResponse(payload=oa_payload([])))
+        result = openalex.discover_works(
+            "agents",
+            limit=1,
+            filter="publication_year:ge:2020,is_oa:true",
+            transport=transport,
+            now=lambda: FIXED_NOW,
+        )
+        query = urllib.parse.urlsplit(transport.requests[0].full_url).query
+        self.assertEqual(
+            urllib.parse.parse_qs(query),
+            {
+                "search": ["agents"],
+                "per_page": ["1"],
+                "filter": ["publication_year:ge:2020,is_oa:true"],
+            },
+        )
+        self.assertEqual(
+            result.to_dict()["filter"], "publication_year:ge:2020,is_oa:true"
+        )
+
+    def test_no_filter_is_sent_or_reported_when_absent(self):
+        transport = FakeTransport(FakeResponse(payload=oa_payload([])))
+
+        result = openalex.discover_works(
+            "agents", transport=transport, now=lambda: FIXED_NOW
+        )
+
+        query = urllib.parse.urlsplit(transport.requests[0].full_url).query
+        self.assertEqual(
+            urllib.parse.parse_qs(query),
+            {"search": ["agents"], "per_page": ["20"]},
+        )
+        self.assertIsNone(result.to_dict()["filter"])
+
+    def test_invalid_query_is_rejected_before_any_transport_call(self):
+        for query in ("", "  \t\n", None):
+            with self.subTest(query=query):
+                transport = FakeTransport(FakeResponse(payload=oa_payload([])))
+                with self.assertRaises(ArleError) as caught:
+                    openalex.discover_works(
+                        query, transport=transport, now=lambda: FIXED_NOW
+                    )
+                self.assertEqual(caught.exception.code, "invalid_query")
+                self.assertEqual(transport.requests, [])
+
+    def test_invalid_limit_is_rejected_before_any_transport_call(self):
+        for limit in (0, -1, 201, 1000, True, "20", 1.5, None):
+            with self.subTest(limit=limit):
+                transport = FakeTransport(FakeResponse(payload=oa_payload([])))
+                with self.assertRaises(ArleError) as caught:
+                    openalex.discover_works(
+                        "agents", limit=limit, transport=transport, now=lambda: FIXED_NOW
+                    )
+                self.assertEqual(caught.exception.code, "invalid_limit")
+                self.assertEqual(transport.requests, [])
+
+    def test_invalid_empty_filter_is_rejected_before_any_transport_call(self):
+        transport = FakeTransport(FakeResponse(payload=oa_payload([])))
+        with self.assertRaises(ArleError) as caught:
+            openalex.discover_works(
+                "agents", filter="   ", transport=transport, now=lambda: FIXED_NOW
+            )
+        self.assertEqual(caught.exception.code, "invalid_filter")
+        self.assertEqual(transport.requests, [])
+
+    def test_limit_200_is_the_accepted_upper_bound(self):
+        transport = FakeTransport(FakeResponse(payload=oa_payload([])))
+
+        result = openalex.discover_works(
+            "agents", limit=200, transport=transport, now=lambda: FIXED_NOW
+        )
+
+        query = urllib.parse.urlsplit(transport.requests[0].full_url).query
+        self.assertEqual(urllib.parse.parse_qs(query)["per_page"], ["200"])
+        self.assertEqual(result.to_dict()["limit"], 200)
+
+    def test_candidate_dedupe_uses_canonical_doi_and_preserves_rank(self):
+        works = [
+            oa_work("W1", "First rank", doi="https://doi.org/10.1000/Duplicate"),
+            oa_work("W2", "Second rank", doi="10.1000/duplicate"),
+            oa_work("W3", "Third rank", doi="https://doi.org/10.1000/unique"),
+            oa_work("W4", "Fourth rank", doi=None),
+        ]
+        transport = FakeTransport(FakeResponse(payload=oa_payload(works)))
+
+        result = openalex.discover_works(
+            "q", limit=4, transport=transport, now=lambda: FIXED_NOW
+        )
+
+        self.assertEqual(
+            [candidate.openalex_id for candidate in result.candidates],
+            ["W1", "W3", "W4"],
+        )
+        self.assertEqual(result.to_dict()["total"], 3)
+
+    def test_candidate_dedupe_uses_canonical_openalex_alias(self):
+        works = [
+            oa_work("W7", "First", doi="10.1000/first"),
+            oa_work("W7", "Duplicate id", doi="10.1000/second"),
+            oa_work("W8", "Kept", doi="10.1000/third"),
+        ]
+        transport = FakeTransport(FakeResponse(payload=oa_payload(works)))
+
+        result = openalex.discover_works(
+            "q", limit=3, transport=transport, now=lambda: FIXED_NOW
+        )
+
+        self.assertEqual(
+            [candidate.openalex_id for candidate in result.candidates],
+            ["W7", "W8"],
+        )
+
+    def test_same_title_is_not_an_identity_alias(self):
+        works = [
+            oa_work("W1", "Same title", doi="10.1000/a"),
+            oa_work("W2", "Same title", doi="10.1000/b"),
+        ]
+        transport = FakeTransport(FakeResponse(payload=oa_payload(works)))
+
+        result = openalex.discover_works(
+            "q", limit=2, transport=transport, now=lambda: FIXED_NOW
+        )
+
+        self.assertEqual(
+            [candidate.openalex_id for candidate in result.candidates],
+            ["W1", "W2"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
