@@ -136,7 +136,7 @@ SQL = """CREATE TABLE example (id INTEGER);"""
 python -m arle --db /path/outside/repo/arle.sqlite search-papers --query "agent" --limit 20
 ```
 
-- `--query` 必填。去首尾空白后不能为空，否则 `invalid_query`。匹配为 Unicode `casefold()` 后的子串包含，匹配字段：`title`、`work_id`、每个 alias、非 null 的 `repo_paper_id`。不做分词、词干化、模糊匹配或相关性打分。
+- `--query` 必填。去首尾空白后不能为空，否则 `invalid_query`。匹配为 Unicode `casefold()` 后的子串包含，匹配字段：`title`、`work_id`、每个 alias、非 null 的 `repo_paper_id`。T07 起还匹配 `work_citations.citekey`（见 [T07 导入契约](arle-import-repo.md)）；返回的 Work 仍是上述五字段。不做分词、词干化、模糊匹配或相关性打分。
 - `--limit` 为整数，默认 20，合法范围 1–1000；越界 `invalid_limit`，非整数 `usage_error`。
 - 结果按 `(title.casefold(), work_id)` 升序；同输入与同数据库内容必须得到逐字节相同的 JSON。`total` 是截断前的命中总数，`works` 是最多 `limit` 个 Work。
 - `data` 形状：
@@ -273,8 +273,10 @@ python -m arle --db "$tmp/arle.sqlite" search-papers --query "MA-001"
 
 ## 9. 已知边界与未测项
 
+> 本节记录 T06 交付时的边界；T07 已新增只读 `import-repo`（见 [T07 导入契约](arle-import-repo.md)）。
+
 - 搜索是简单子串匹配，不是 BM25/FTS，也没有相关性分数、分页 offset 或跨 Work 去重。
-- 没有真实论文/引用库导入（T07），没有外部发现（T08+），没有全文、段落、claim 或模型；这些均不在 T06。
+- T06 时没有真实论文/引用库导入（T07 已补），没有外部发现（T08+），没有全文、段落、claim 或模型；这些均不在 T06。
 - 只做了确定性的并发首次打开重读 ledger 回归测试；未做大规模并发写者压力测试。仍然依赖 SQLite 的 `BEGIN IMMEDIATE` 事务与唯一约束。
 - 未实现数据库 schema 降级；旧程序打开新 ledger 会 fail closed。
 - 已实机验证 Windows + Python 3.12；代码只用 Python 3.11+ 标准库语法，但未实机运行 Windows 以外系统。CI 的 `workflow validate` 与 `unittest discover` 会在 Linux 上执行同一套测试。

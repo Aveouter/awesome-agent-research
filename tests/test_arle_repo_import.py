@@ -108,6 +108,21 @@ class RepoImportTestCase(unittest.TestCase):
         finally:
             connection.close()
 
+    def snapshot_database(self):
+        return {
+            table: sorted(tuple(row) for row in self.query(f"SELECT * FROM {table}"))
+            for table in ("works", "work_aliases", "work_citations", "schema_migrations")
+        }
+
+    def copy_repo(self) -> Path:
+        destination = self.tmp / "repo-copy"
+        shutil.copytree(
+            ROOT,
+            destination,
+            ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc", ".tmp"),
+        )
+        return destination
+
 
 class RepoImportAcceptanceTests(RepoImportTestCase):
     def test_import_real_repository_registers_30_works_and_30_citekeys(self):
@@ -273,6 +288,208 @@ class RepoImportIdempotencyAndSearchTests(RepoImportTestCase):
         self.assertEqual(
             by_other_citekey["data"]["works"][0]["repo_paper_id"], "CL-001"
         )
+
+
+class RepoImportConflictAndValidationTests(RepoImportTestCase):
+    def seed_fixture(self, works):
+        path = self.tmp / "fixture.json"
+        path.write_text(json.dumps({"works": works}), encoding="utf-8")
+        return self.invoke_ok("seed-fixture", "--fixture", path)
+
+    def invoke_failed(self, *args, expect_data=False):
+        proc = self.run_arle(*args)
+        self.assertNotEqual(proc.returncode, 0, msg=proc.stdout)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(set(payload), {"schema_version", "data", "warnings", "errors"})
+        self.assertEqual(payload["schema_version"], "1.0")
+        self.assertTrue(payload["errors"])
+        self.assertEqual(payload["warnings"], [])
+        for diagnostic in payload["errors"]:
+            self.assertEqual(set(diagnostic), {"code", "message"})
+            self.assertTrue(diagnostic["message"])
+        if not expect_data:
+            self.assertIsNone(payload["data"])
+        return payload
+
+    def test_alias_conflict_is_rejected_and_the_whole_import_rolls_back(self):
+        self.seed_fixture(
+            [
+                {
+                    "title": "Conflicting Fixture Work",
+                    "year": 2024,
+                    "aliases": ["https://aclanthology.org/2025.acl-long.421"],
+                    "repo_paper_id": "ZZ-999",
+                }
+            ]
+        )
+        before_database = self.snapshot_database()
+        before_repo = _snapshot(ROOT)
+
+        payload = self.invoke_failed("import-repo", "--repo", ROOT, expect_data=True)
+
+        self.assertEqual(payload["errors"][0]["code"], "import_conflict")
+        messages = " ".join(error["message"] for error in payload["errors"])
+        self.assertIn("aclanthology.org/2025.acl-long.421", messages)
+        self.assertIn("alias", messages)
+        data = payload["data"]
+        self.assertEqual(data["conflicts"], 1)
+        self.assertEqual(data["registered"], 29)
+        self.assertEqual(data["unchanged"], 0)
+        self.assertIs(data["applied"], False)
+        self.assertEqual(data["total_works"], 1)
+        self.assertEqual(data["total_citekeys"], 0)
+        self.assertEqual(self.snapshot_database(), before_database)
+        self.assertEqual(self.query("SELECT COUNT(*) FROM works")[0][0], 1)
+        self.assertEqual(self.query("SELECT COUNT(*) FROM work_aliases")[0][0], 1)
+        self.assertEqual(self.query("SELECT COUNT(*) FROM work_citations")[0][0], 0)
+        self.assertEqual(
+            self.query("SELECT title FROM works")[0][0], "Conflicting Fixture Work"
+        )
+        self.assertEqual(_snapshot(ROOT), before_repo)
+
+    def test_repo_paper_id_owned_by_another_work_is_a_conflict(self):
+        self.seed_fixture(
+            [
+                {
+                    "title": "Another Fixture Work",
+                    "year": 2024,
+                    "aliases": ["arXiv:9999.99991"],
+                    "repo_paper_id": "MA-001",
+                }
+            ]
+        )
+
+        payload = self.invoke_failed("import-repo", "--repo", ROOT, expect_data=True)
+
+        self.assertEqual(payload["errors"][0]["code"], "import_conflict")
+        self.assertIn(
+            "repo_paper_id", " ".join(error["message"] for error in payload["errors"])
+        )
+        self.assertEqual(payload["data"]["conflicts"], 1)
+        self.assertEqual(self.query("SELECT COUNT(*) FROM works")[0][0], 1)
+
+    def test_citekey_owned_by_another_work_is_a_conflict(self):
+        seeded = self.seed_fixture(
+            [
+                {
+                    "title": "Another Fixture Work",
+                    "year": 2024,
+                    "aliases": ["arXiv:9999.99992"],
+                    "repo_paper_id": "ZZ-888",
+                }
+            ]
+        )
+        self.assertEqual(seeded["data"]["works_inserted"], 1)
+        connection = sqlite3.connect(self.db)
+        try:
+            work_id = connection.execute(
+                "SELECT work_id FROM works WHERE repo_paper_id = ?", ("ZZ-888",)
+            ).fetchone()[0]
+            connection.execute(
+                "INSERT INTO work_citations (work_id, citekey, bibtex) VALUES (?, ?, ?)",
+                (work_id, "cemri2025mast", "@misc{cemri2025mast,}"),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+        payload = self.invoke_failed("import-repo", "--repo", ROOT, expect_data=True)
+
+        self.assertEqual(payload["errors"][0]["code"], "import_conflict")
+        self.assertIn(
+            "citekey", " ".join(error["message"] for error in payload["errors"])
+        )
+        self.assertEqual(payload["data"]["conflicts"], 1)
+        self.assertEqual(self.query("SELECT COUNT(*) FROM works")[0][0], 1)
+
+    def test_existing_work_with_the_same_alias_but_a_different_title_conflicts(self):
+        self.seed_fixture(
+            [
+                {
+                    "title": "Different Title",
+                    "year": 2025,
+                    "aliases": ["arXiv:2503.13657"],
+                    "repo_paper_id": "MA-001",
+                }
+            ]
+        )
+
+        payload = self.invoke_failed("import-repo", "--repo", ROOT, expect_data=True)
+
+        self.assertEqual(payload["errors"][0]["code"], "import_conflict")
+        self.assertIn(
+            "title", " ".join(error["message"] for error in payload["errors"])
+        )
+        self.assertEqual(payload["data"]["conflicts"], 1)
+        self.assertEqual(
+            self.query("SELECT title FROM works")[0][0], "Different Title"
+        )
+
+    def test_invalid_repo_record_is_rejected_before_the_database_is_opened(self):
+        repo = self.copy_repo()
+        tracker = repo / "papers.md"
+        text = tracker.read_text(encoding="utf-8")
+        changed = text.replace(
+            "| RA-010 | RSI 与 Auto Research | arXiv 2026 |",
+            "| RA-010 | RSI 与 Auto Research | arXiv |",
+        )
+        self.assertNotEqual(changed, text)
+        tracker.write_text(changed, encoding="utf-8")
+        before = _snapshot(repo)
+
+        payload = self.invoke_failed("import-repo", "--repo", repo)
+
+        self.assertEqual(payload["errors"][0]["code"], "invalid_repo")
+        self.assertIn("year", payload["errors"][0]["message"])
+        self.assertFalse(self.db.exists())
+        self.assertEqual(_snapshot(repo), before)
+
+    def test_bad_citekey_mapping_fails_repository_validation_without_writes(self):
+        self.invoke_ok("import-repo", "--repo", ROOT)
+        before = self.snapshot_database()
+        repo = self.copy_repo()
+        mapping_path = repo / "references" / "paper-citekeys.json"
+        mapping = json.loads(mapping_path.read_text(encoding="utf-8"))
+        del mapping["RA-010"]
+        mapping_path.write_text(json.dumps(mapping, ensure_ascii=False), encoding="utf-8")
+
+        payload = self.invoke_failed("import-repo", "--repo", repo)
+
+        self.assertEqual(payload["errors"][0]["code"], "repo_validation_failed")
+        self.assertIn("RA-010", payload["errors"][0]["message"])
+        self.assertEqual(self.snapshot_database(), before)
+
+    def test_database_error_mid_transaction_rolls_back_every_record(self):
+        from arle.db import open_database
+
+        connection = open_database(str(self.db))
+        try:
+            connection.execute(
+                "CREATE TRIGGER reject_last_work BEFORE INSERT ON works "
+                "WHEN NEW.repo_paper_id = 'RA-010' "
+                "BEGIN SELECT RAISE(ABORT, 'injected failure'); END"
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+        payload = self.invoke_failed("import-repo", "--repo", ROOT)
+
+        self.assertEqual(payload["errors"][0]["code"], "database_error")
+        self.assertIn("injected failure", payload["errors"][0]["message"])
+        self.assertEqual(self.query("SELECT COUNT(*) FROM works")[0][0], 0)
+        self.assertEqual(self.query("SELECT COUNT(*) FROM work_aliases")[0][0], 0)
+        self.assertEqual(self.query("SELECT COUNT(*) FROM work_citations")[0][0], 0)
+
+    def test_missing_repo_and_missing_argument_are_reported_cleanly(self):
+        missing = self.invoke_failed(
+            "import-repo", "--repo", self.tmp / "does-not-exist"
+        )
+        self.assertEqual(missing["errors"][0]["code"], "repo_unreadable")
+        self.assertIn("does-not-exist", missing["errors"][0]["message"])
+
+        no_argument = self.invoke_failed("import-repo")
+        self.assertEqual(no_argument["errors"][0]["code"], "usage_error")
 
 
 if __name__ == "__main__":
