@@ -750,7 +750,7 @@ class VerifyQueryAndPersistenceTests(VerifyTestBase):
     def test_migration_ledger_has_0021_and_claim_tables_exist(self):
         with sqlite3.connect(self.db) as connection:
             versions = [row[0] for row in connection.execute("SELECT version FROM schema_migrations ORDER BY version")]
-            self.assertEqual(versions, ["0001", "0010", "0011", "0020", "0021", "0022"])
+            self.assertEqual(versions, ["0001", "0010", "0011", "0020", "0021", "0022", "0023"])
             names = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
             self.assertTrue({"claims", "evidence", "claim_evidence", "evidence_checks"} <= names)
             count = connection.execute("SELECT COUNT(*) FROM works").fetchone()[0]
