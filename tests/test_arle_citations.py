@@ -852,6 +852,28 @@ class CitationValidationTests(unittest.TestCase):
                     "https://api.openalex.org/works/W100",
                 )
 
+    def test_malformed_openalex_url_is_an_invalid_id_error_not_internal_error(self):
+        self._assert_code(
+            "invalid_openalex_id",
+            openalex_id="https://[not-an-ipv6/W100",
+            direction="forward",
+        )
+
+    def test_direction_is_trimmed_casefolded_and_host_case_is_ignored(self):
+        transport = FakeTransport(
+            FakeResponse(payload=work_payload("W100", [])),
+            FakeResponse(payload=reverse_payload([])),
+        )
+        result = openalex_citations.citation_neighbors(
+            "HTTPS://OpenAlex.org/W100",
+            direction="  BOTH  ",
+            transport=transport,
+            now=lambda: FIXED_NOW,
+        )
+        self.assertEqual(result.to_dict()["direction"], "both")
+        self.assertEqual(result.to_dict()["openalex_id"], "W100")
+        self.assertEqual(len(transport.requests), 2)
+
     def test_invalid_referenced_works_shape_is_an_invalid_response(self):
         payloads = [
             {"id": "https://openalex.org/W100"},
