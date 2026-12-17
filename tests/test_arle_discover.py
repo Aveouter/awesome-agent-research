@@ -15,7 +15,8 @@ import unittest
 import urllib.error
 import urllib.parse
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
 from pathlib import Path
 from unittest import mock
 
@@ -280,6 +281,20 @@ class DiscoverCliTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(payload["data"]["candidates"][0]["title"], title)
         self.assertIn(title.encode("utf-8"), raw)
+
+    def test_cli_discover_reads_api_key_from_environment_without_echoing_it(self):
+        secret = "cli-environment-secret-key-789"
+        transport = FakeTransport(FakeResponse(payload=oa_payload([])))
+        with mock.patch.dict(os.environ, {"ARLE_OPENALEX_API_KEY": secret}):
+            with mock.patch.object(openalex, "default_transport", transport):
+                code, payload, raw = run_cli(["discover", "--query", "agents"])
+
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            transport.requests[0].get_header("Authorization"), f"Bearer {secret}"
+        )
+        self.assertNotIn(secret.encode("utf-8"), raw)
+        self.assertNotIn(secret, transport.requests[0].full_url)
 
 
 class OpenAlexDiscoveryTests(unittest.TestCase):
@@ -735,6 +750,20 @@ class OpenAlexDiscoveryTests(unittest.TestCase):
         self.assertEqual(
             transport.requests[0].get_header("Authorization"), "Bearer explicit-key-xyz"
         )
+
+    def test_retry_after_http_date_is_parsed_against_the_clock(self):
+        retry_at = format_datetime(FIXED_NOW + timedelta(seconds=7), usegmt=True)
+        transport = FakeTransport(
+            FakeResponse(429, headers={"Retry-After": retry_at}),
+            FakeResponse(200, payload=oa_payload([])),
+        )
+        sleeps = []
+
+        openalex.discover_works(
+            "q", transport=transport, sleep=sleeps.append, now=lambda: FIXED_NOW
+        )
+
+        self.assertEqual(sleeps, [7.0])
 
 
 if __name__ == "__main__":
