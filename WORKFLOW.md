@@ -32,9 +32,11 @@ CAPTURE → REGISTER → READ & NOTE ↔ CONNECT ↔ REVIEW & RETRIEVE
 
 区分作者报告、直接证据、间接观察和个人推断；未核实写“原文尚未核实”，缺失写“原文未报告”。AI 辅助导读只更新笔记和核验范围；只有用户明确报告或授权人工进度变更，才同步总表与笔记 Status 镜像。
 
+只补充正文内容（TL;DR、Method、Takeaways、个人理解、证据位置等）而未改变 Status、Evidence 或总表索引字段（方向、年份/会议、标题、笔记链接、下一步）时，无需为形式同步修改 `papers.md`；这些字段或元数据改变时，仍须在同一个变更中同步 `papers.md`（元数据另同步 `references/library.bib`）。
+
 ## 阅读状态与证据
 
-papers.md 是阅读状态唯一权威来源；笔记 Status 是校验镜像，README 只列稳定元数据与链接。
+papers.md 是阅读状态唯一权威来源；笔记 Status 是校验镜像，README 只列稳定元数据与链接。README 可以解释状态含义或给出不含论文 ID 的通用示例（如 `TO_READ / skimmed`），但含论文 ID 的行或表格行不得复制该篇的 Status 或 Evidence；`workflow.py validate` 会拒绝这种逐篇动态状态副本。
 
 | Status | 含义 | 可迁移到 |
 |---|---|---|

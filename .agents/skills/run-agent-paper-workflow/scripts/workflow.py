@@ -22,6 +22,19 @@ STATUSES = {"TO_READ", "SKIMMED", "DEEP_READ", "ARCHIVED"}
 LEGACY_STATUSES = {"DROPPED", "REPRODUCING", "REPRODUCED"}
 EVIDENCE_LEVELS = {"abstract-only", "skimmed", "full-paper"}
 LEGACY_EVIDENCE_LEVELS = {"reproduced"}
+# Status and evidence tokens derived from the validator sets; README may not copy them per paper.
+# ASCII-only boundaries catch tokens glued to CJK text, which Python's Unicode \b would miss.
+README_DYNAMIC_STATE_PATTERN = re.compile(
+    r"(?<![A-Za-z0-9_])(?:"
+    + "|".join(
+        re.escape(value)
+        for value in sorted(
+            STATUSES | LEGACY_STATUSES | EVIDENCE_LEVELS | LEGACY_EVIDENCE_LEVELS
+        )
+    )
+    + r")(?![A-Za-z0-9_])"
+)
+
 TRANSITIONS = {
     "TO_READ": {"SKIMMED", "DEEP_READ", "ARCHIVED"},
     "SKIMMED": {"DEEP_READ", "ARCHIVED"},
@@ -41,6 +54,13 @@ REQUIRED_FILES = {
     "templates/paper-note.md",
 }
 PAPER_ID_PATTERN = re.compile(r"^(?:MA|CL|MC|X|LS|RA)-\d{3}$")
+# Derived from PAPER_ID_PATTERN so README checks cover every ID family.
+PAPER_ID_IN_TEXT_PATTERN = re.compile(
+    r"(?<![A-Za-z0-9_-])"
+    + PAPER_ID_PATTERN.pattern.removeprefix("^").removesuffix("$")
+    + r"(?![A-Za-z0-9_-])"
+)
+
 MARKDOWN_LINK_PATTERN = re.compile(r"(?<!!)\[[^\]]+\]\(([^)]+)\)")
 NOTE_LINK_PATTERN = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
 READING_STATUSES = frozenset(STATUSES - {"ARCHIVED"})
@@ -363,12 +383,11 @@ def validate(root: Path | None = None, tracker: Path | None = None) -> list[str]
     readme = root / "README.md"
     if readme.is_file():
         content = readme.read_text(encoding="utf-8")
-        status_pattern = r"\b(?:TO_READ|SKIMMED|DEEP_READ|ARCHIVED|DROPPED|REPRODUCING|REPRODUCED)\b"
-        if re.search(status_pattern + r"\s*/\s*[a-z-]+", content) or any(
-            re.search(r"\b(?:MA|CL|MC|X)-\d{3}\b", line) and re.search(status_pattern, line)
-            for line in content.splitlines()
-        ):
-            errors.append("README.md: per-paper status/evidence must only be maintained in papers.md")
+        for line_number, line in enumerate(content.splitlines(), 1):
+            if PAPER_ID_IN_TEXT_PATTERN.search(line) and README_DYNAMIC_STATE_PATTERN.search(line):
+                errors.append(
+                    f"README.md:{line_number}: per-paper status/evidence must only be maintained in papers.md"
+                )
     return errors
 
 
