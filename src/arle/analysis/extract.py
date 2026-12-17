@@ -14,10 +14,10 @@ import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 
+from ..document_store import get_passage
 from ..errors import ArleError
 from ..providers.generation import DATA_END, DATA_START, GenerationLimits
 from ..retrieval.bm25 import DEFAULT_K, MAX_K, search_passages
-from ..document_store import get_passage
 
 ASSESSMENT = "unverified"
 SCOPE_FIELDS = ("model", "dataset", "split", "metric", "unit", "budget")
@@ -38,12 +38,10 @@ CLAIM_FIELDS = (
     "assessment",
 )
 
-_NULLABLE_STRING = {
-    "anyOf": [{"type": "string", "minLength": 1, "maxLength": 1000}, {"type": "null"}]
-}
+_NULLABLE_STRING = {"anyOf": [{"type": "string"}, {"type": "null"}]}
 _FIELD_VALUE = {
     "anyOf": [
-        {"type": "string", "maxLength": 1000},
+        {"type": "string"},
         {"type": "number"},
         {"type": "boolean"},
         {"type": "null"},
@@ -62,9 +60,9 @@ EXTRACTION_SCHEMA: dict[str, object] = {
                 "additionalProperties": False,
                 "required": list(CLAIM_FIELDS),
                 "properties": {
-                    "claim_id": {"type": "string", "minLength": 1, "maxLength": 200},
+                    "claim_id": {"type": "string"},
                     "kind": {"type": "string", "enum": list(CLAIM_KINDS)},
-                    "proposition": {"type": "string", "minLength": 1, "maxLength": 4000},
+                    "proposition": {"type": "string"},
                     "scope": {
                         "type": "object",
                         "additionalProperties": False,
@@ -78,12 +76,11 @@ EXTRACTION_SCHEMA: dict[str, object] = {
                             "additionalProperties": False,
                             "required": ["name", "value", "evidence_ids", "status"],
                             "properties": {
-                                "name": {"type": "string", "minLength": 1, "maxLength": 200},
+                                "name": {"type": "string"},
                                 "value": _FIELD_VALUE,
                                 "evidence_ids": {
                                     "type": "array",
-                                    "items": {"type": "string", "minLength": 1},
-                                    "uniqueItems": True,
+                                    "items": {"type": "string"},
                                 },
                                 "status": {"type": "string", "enum": list(FIELD_STATUSES)},
                             },
@@ -91,11 +88,9 @@ EXTRACTION_SCHEMA: dict[str, object] = {
                     },
                     "evidence_ids": {
                         "type": "array",
-                        "minItems": 1,
-                        "items": {"type": "string", "minLength": 1},
-                        "uniqueItems": True,
+                        "items": {"type": "string"},
                     },
-                    "assessment": {"type": "string", "const": ASSESSMENT},
+                    "assessment": {"type": "string", "enum": [ASSESSMENT]},
                 },
             },
         }
@@ -253,12 +248,16 @@ def build_extraction_prompt(
         "appear verbatim (case-insensitive) in a claim's evidence passage.\n"
         "If no candidate claim is supported, return {\"claims\": []}.\n"
     )
+    data_json = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+    # Angle brackets cannot close or reopen the sentinel block from inside a
+    # quoted passage string; JSON decoders still restore the original text.
+    data_json = data_json.replace("<", "\\u003c").replace(">", "\\u003e")
     return (
         instructions
         + "\n"
         + DATA_START
         + "\n"
-        + json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+        + data_json
         + "\n"
         + DATA_END
         + "\n\nJSON Schema:\n"
@@ -486,6 +485,7 @@ def _parse_provider_payload(
             )
         )
     return claims
+
 
 def _retrieve_passages(connection: sqlite3.Connection, question: str, work_id: str, k: int):
     search = search_passages(connection, question, k=k, work_id=work_id)
