@@ -4,7 +4,7 @@ The registration command is deliberately repository-first: it reads a candidate
 JSON file, validates the tracked papers/notes/citations/inbox, proposes the next
 unused paper ID and only writes to an explicitly named repository when the
 caller passes --apply together with the content revision printed by dry-run.
-"""""
+"""
 from __future__ import annotations
 
 import contextlib
