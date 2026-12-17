@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import socket
 import urllib.error
 import urllib.parse
@@ -97,6 +98,115 @@ class FakeJsonProvider:
         if isinstance(response, str):
             return response
         return json.dumps(response, ensure_ascii=False)
+
+
+
+
+
+def _decode_prompt_data(prompt: str) -> dict:
+    start = prompt.find(DATA_START)
+    if start < 0:
+        raise ValueError("prompt has no untrusted-data block")
+    cursor = start + len(DATA_START)
+    while cursor < len(prompt) and prompt[cursor].isspace():
+        cursor += 1
+    try:
+        data, end = json.JSONDecoder().raw_decode(prompt, cursor)
+    except ValueError as exc:
+        raise ValueError(f"prompt untrusted-data block is not valid JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError("prompt untrusted-data block must be a JSON object")
+    if not prompt[end:].lstrip().startswith(DATA_END):
+        raise ValueError("prompt untrusted-data block has no closing sentinel")
+    return data
+
+
+def _alnum_terms(text: str) -> list[str]:
+    terms: list[str] = []
+    current: list[str] = []
+    for character in text.casefold():
+        if character.isalnum():
+            current.append(character)
+        elif current:
+            terms.append("".join(current))
+            current = []
+    if current:
+        terms.append("".join(current))
+    return terms
+
+
+def _split_sentences(text: str) -> list[str]:
+    parts = re.split(r"(?<=[.!?])\s+|(?<=[。！？])", text.strip())
+    return [part.strip() for part in parts if part.strip()]
+
+
+class RuleBasedFakeProvider:
+    """Deterministic offline baseline for the default extract command.
+
+    It never calls a model or the network.  For each retrieved passage it
+    quotes one sentence that overlaps the question (or the first sentence) as
+    an unverified candidate.  It does not invent scope fields, units or values:
+    scope is all null and fields is always empty.  The class is intentionally
+    simple so the offline demo and tests stay fully reproducible.
+    """
+
+    name = "fake"
+
+    def generate_json(
+        self,
+        prompt: str,
+        schema: Mapping[str, object],
+        limits: GenerationLimits,
+    ) -> str:
+        data = _decode_prompt_data(prompt)
+        question = data.get("question")
+        if not isinstance(question, str):
+            raise ValueError("prompt data has no question")
+        terms = _alnum_terms(question)
+        passages = data.get("passages")
+        if not isinstance(passages, list):
+            raise ValueError("prompt data has no passages array")
+        claims: list[dict[str, object]] = []
+        for passage in passages:
+            if not isinstance(passage, dict):
+                continue
+            text = passage.get("text")
+            passage_id = passage.get("passage_id")
+            if not isinstance(text, str) or not isinstance(passage_id, str):
+                continue
+            sentences = _split_sentences(text)
+            if not sentences:
+                continue
+            chosen = None
+            for sentence in sentences:
+                folded = sentence.casefold()
+                if any(term in folded for term in terms):
+                    chosen = sentence
+                    break
+            if chosen is None:
+                chosen = sentences[0]
+            proposition = chosen[:4000].strip()
+            if not proposition:
+                continue
+            claims.append(
+                {
+                    "claim_id": f"fake-claim-{len(claims) + 1}",
+                    "kind": "author_report",
+                    "proposition": proposition,
+                    "scope": {
+                        "model": None,
+                        "dataset": None,
+                        "split": None,
+                        "metric": None,
+                        "unit": None,
+                        "budget": None,
+                    },
+                    "fields": [],
+                    "evidence_ids": [passage_id],
+                    "assessment": "unverified",
+                }
+            )
+        return json.dumps({"claims": claims}, ensure_ascii=False)
 
 
 def _close_quietly(response: object) -> None:
@@ -293,6 +403,8 @@ def build_provider(
     transport: Transport | None = None,
 ) -> JsonProvider:
     """Resolve a named provider without contacting any network service."""
+    if name == "fake":
+        return RuleBasedFakeProvider()
     if name == "openai-compatible":
         values = _resolve_environment(environ)
         base_url = (values.get(BASE_URL_ENV_VAR) or "").strip()
@@ -330,6 +442,7 @@ __all__ = [
     "MODEL_ENV_VAR",
     "OpenAICompatibleProvider",
     "ProviderCall",
+    "RuleBasedFakeProvider",
     "build_provider",
     "default_transport",
 ]
