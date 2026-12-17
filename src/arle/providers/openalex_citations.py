@@ -94,8 +94,11 @@ def normalize_openalex_id(raw: object) -> str:
         )
     text = raw.strip()
     if "://" in text:
-        parts = urllib.parse.urlsplit(text)
-        if (parts.hostname or "").casefold() not in _OPENALEX_HOSTS:
+        try:
+            parts = urllib.parse.urlsplit(text)
+        except ValueError:
+            parts = None
+        if parts is None or (parts.hostname or "").casefold() not in _OPENALEX_HOSTS:
             raise ArleError(
                 "invalid_openalex_id",
                 f"openalex_id must name an openalex.org work: {raw!r}",
@@ -141,7 +144,9 @@ def _validate_limit(limit: object) -> int:
 
 def _validate_depth(depth: object) -> int:
     if isinstance(depth, bool) or not isinstance(depth, int) or depth != DEPTH:
-        raise ArleError("invalid_depth", "depth must be 1; only direct neighbors are supported")
+        raise ArleError(
+            "invalid_depth", "depth must be 1; only direct neighbors are supported"
+        )
     return depth
 
 
