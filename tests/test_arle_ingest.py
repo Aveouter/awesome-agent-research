@@ -723,8 +723,8 @@ class MigrationUpgradeTests(unittest.TestCase):
             connection.close()
 
         versions = [item.version for item in discover_migrations()]
-        # T12 appends 0011_passage_search; T07 appends 0020_repo_import.
-        self.assertEqual(versions, ["0001", "0010", "0011", "0020", "0021"])
+        # T12 appends 0011_passage_search; T07 appends 0020_repo_import; T18 appends 0022_research.
+        self.assertEqual(versions, ["0001", "0010", "0011", "0020", "0021", "0022"])
         self.assertEqual(
             [item.name for item in discover_migrations()],
             [
@@ -733,6 +733,7 @@ class MigrationUpgradeTests(unittest.TestCase):
                 "0011_passage_search",
                 "0020_repo_import",
                 "0021_claim_verification",
+                "0022_research",
             ],
         )
 
@@ -752,6 +753,7 @@ class MigrationUpgradeTests(unittest.TestCase):
                     ("0011", "0011_passage_search"),
                     ("0020", "0020_repo_import"),
                     ("0021", "0021_claim_verification"),
+                    ("0022", "0022_research"),
                 ],
             )
             tables = {
