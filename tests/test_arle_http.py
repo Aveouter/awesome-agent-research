@@ -10,6 +10,7 @@ import http.client
 import io
 import json
 import shutil
+import socket
 import sqlite3
 import sys
 import tempfile
@@ -667,6 +668,26 @@ class HttpApiErrorAndSecurityTests(HttpApiTestBase):
         finally:
             connection.close()
         self.assertEqual(count, 2)
+
+    def test_missing_content_length_is_411_envelope(self):
+        with socket.create_connection(("127.0.0.1", self.port), timeout=10) as sock:
+            sock.sendall(
+                b"POST /search-papers HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Connection: close\r\n"
+                b"\r\n"
+            )
+            chunks = []
+            while True:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        raw = b"".join(chunks)
+        head, body = raw.split(b"\r\n\r\n", 1)
+        self.assertTrue(head.startswith(b"HTTP/1.1 411"), head)
+        payload = json.loads(body.decode("utf-8"))
+        self.assert_error((411, payload, None, body), 411, "length_required")
 
     def test_wrong_method_is_405_with_allow_header(self):
         for method, path, allow in [
