@@ -3,7 +3,7 @@
 本仓库是个人 Agent 论文阅读与知识记录系统。
 
 - **Capture**：标题、链接与可选理由进入 inbox，无 ID 或笔记。
-- **Register**：查重后分配永久 ID，登记 papers.md、唯一笔记与引用。同论文不同版本沿用 ID。MA（多 Agent）、CL（持续学习）、MC（元认知）、X（跨方向）编号不复用。
+- **Register**：查重后分配永久 ID，登记 papers.md、唯一笔记与引用。同论文不同版本沿用 ID。MA（多 Agent）、CL（持续学习）、MC（元认知）、X（跨方向）、LS（大小模型协同学习）、RA（RSI 与 Auto Research）编号不复用。
 - **Status**：人工阅读进度 TO_READ、SKIMMED、DEEP_READ、ARCHIVED；papers.md 是唯一权威，笔记是镜像。AI 导读不代表人读过。
 - **Evidence level**：记录核验材料范围 abstract-only、skimmed、full-paper，不是状态或可信度评分；历史兼容见 WORKFLOW.md。
 - **Paper note**：唯一主笔记，记录问题、方法、证据和个人理解，重读更新原页。

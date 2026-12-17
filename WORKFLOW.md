@@ -14,7 +14,7 @@ CAPTURE → REGISTER → READ & NOTE ↔ CONNECT ↔ REVIEW & RETRIEVE
 
 ## Register：正式收录
 
-先检查 papers.md、notes/ 和 references/library.bib 的标题、DOI/arXiv ID 和链接。同论文不同版本沿用原 ID 和笔记。确认无重复才分配下一个未使用 ID（MA/CL/MC/X-###），复制 templates/paper-note.md，登记总表与引用。默认 TO_READ / abstract-only，实际核验更多材料再记录 Evidence。inbox 标注登记 ID，保留来源；ID 不复用。
+先检查 papers.md、notes/ 和 references/library.bib 的标题、DOI/arXiv ID 和链接。同论文不同版本沿用原 ID 和笔记。确认无重复才分配下一个未使用 ID（MA/CL/MC/X/LS/RA-###），复制 templates/paper-note.md，登记总表与引用。默认 TO_READ / abstract-only，实际核验更多材料再记录 Evidence。inbox 标注登记 ID，保留来源；ID 不复用。
 
 ## Read & Note：阅读与记录
 
