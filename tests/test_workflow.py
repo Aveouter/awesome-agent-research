@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -220,6 +221,46 @@ class WorkflowTest(unittest.TestCase):
 
         self.assertEqual(result, 0)
         self.assertIn("- Status：SKIMMED", self.note.read_text(encoding="utf-8"))
+
+    def test_staging_skips_restricted_runtime_directories(self) -> None:
+        runtime_names = (
+            ".tmp",
+            ".venv",
+            "node_modules",
+            "__pycache__",
+            ".pytest_cache",
+            ".test-tmp",
+        )
+        for name in runtime_names:
+            directory = self.root / name
+            directory.mkdir()
+            (directory / "local-only.txt").write_text("must not be copied", encoding="utf-8")
+
+        real_copytree = shutil.copytree
+
+        def copy_or_fail(source_file, destination_file):
+            relative = Path(source_file).relative_to(self.root)
+            if relative.parts[0] in runtime_names:
+                raise PermissionError(f"simulated restricted path: {relative}")
+            return shutil.copy2(source_file, destination_file)
+
+        def restricted_copytree(source, destination, *args, **kwargs):
+            if "copy_function" in kwargs:
+                kwargs["copy_function"] = copy_or_fail
+            elif len(args) >= 3:
+                args = (*args[:2], copy_or_fail, *args[3:])
+            else:
+                kwargs["copy_function"] = copy_or_fail
+            return real_copytree(source, destination, *args, **kwargs)
+
+        with mock.patch.object(workflow, "REQUIRED_FILES", set()), mock.patch.object(
+            workflow.shutil, "copytree", restricted_copytree
+        ):
+            result = workflow.transition("MA-001", "SKIMMED", None)
+
+        self.assertEqual(result, 0)
+        self.assertIn("- Status：SKIMMED", self.note.read_text(encoding="utf-8"))
+        self.assertEqual(self.check(), [])
 
     def test_broken_link_reason_fails_without_changing_original_bytes(self) -> None:
         tracker_before = self.tracker.read_bytes()

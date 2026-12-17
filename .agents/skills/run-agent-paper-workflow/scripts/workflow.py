@@ -44,6 +44,44 @@ PAPER_ID_PATTERN = re.compile(r"^(?:MA|CL|MC|X|LS|RA)-\d{3}$")
 MARKDOWN_LINK_PATTERN = re.compile(r"(?<!!)\[[^\]]+\]\(([^)]+)\)")
 NOTE_LINK_PATTERN = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
 
+# Local runtime, cache, and attachment directories are never part of the validated snapshot.
+STAGING_IGNORE_PATTERNS = (
+    ".git",
+    ".tmp",
+    ".test-tmp",
+    ".venv",
+    "venv",
+    "node_modules",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".tox",
+    ".nox",
+    ".cache",
+    ".dsh",
+    ".codex",
+    ".claude",
+    ".idea",
+    ".vscode",
+    ".ipynb_checkpoints",
+    "Zotero",
+    "ZoteroProfile",
+    "cache",
+    "inbox",
+    "exports",
+    "work",
+    "data",
+    "models",
+    "checkpoints",
+    "outputs",
+    "traces",
+    ".eggs",
+    "build",
+    "dist",
+    "*.egg-info",
+)
+
 
 def _resolve_paths(root: Path | None = None, tracker: Path | None = None) -> tuple[Path, Path]:
     return (
@@ -291,7 +329,7 @@ def _staged_validation_errors(
         shutil.copytree(
             root,
             staging_root,
-            ignore=shutil.ignore_patterns(".git", "__pycache__"),
+            ignore=shutil.ignore_patterns(*STAGING_IGNORE_PATTERNS),
         )
         try:
             staged_tracker = staging_root / tracker.resolve().relative_to(root.resolve())
