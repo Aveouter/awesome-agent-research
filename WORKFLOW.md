@@ -50,7 +50,7 @@ python3 .agents/skills/run-agent-paper-workflow/scripts/workflow.py transition M
 - REPRODUCING / REPRODUCED：实验进度保留在历史记录或独立实验页；人工状态依据用户确认选择，未知则保留旧值并提示，不猜测 DEEP_READ。
 - reproduced Evidence：保留复现证据引用，核对材料范围后明确改为 full-paper 等，不静默转换。
 
-当前 13 篇无需旧状态转换；MA-001 至 MA-004 的 DEEP_READ 与 skimmed Evidence 保留。
+2026-12-17 新增两个方向后共 30 篇：2026-09 的 13 篇无需旧状态转换；MA-001 至 MA-004 的 DEEP_READ 与 skimmed Evidence 保留；新增 LS-001–LS-007 与 RA-001–RA-010 均为 TO_READ / abstract-only。
 
 ## Connect：知识连接
 

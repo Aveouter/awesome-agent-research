@@ -4,14 +4,18 @@ A personal paper reading and knowledge recording system for AI agents.
 
 本仓库存放研究笔记、引用和必要的维护源码；PDF、Zotero 数据及全文提取材料只保存在本地 `D:\paper`。首次使用请按[文献文件与 Git 边界](docs/storage-boundaries.md)启用提交和推送检查。
 
-本仓库持续整理三个相互关联的方向：**多 Agent 协同**、**Agent 持续学习**与 **Agent 元认知**。可选历史研究主线是：利用元认知进行能力评估、路由和验证，通过持续学习积累经验，从而构建可靠、自适应的多 Agent 系统。
+本仓库持续整理五个方向：既有的 **多 Agent 协同**、**Agent 持续学习**与 **Agent 元认知**，以及 2026-12 新增的 **大小模型协同学习** 与 **RSI 与 Auto Research**。可选历史研究主线是：利用元认知进行能力评估、路由和验证，通过持续学习积累经验，从而构建可靠、自适应的多 Agent 系统。
 
 [论文总表](papers.md) · [明日综述阅读包](reports/2026-09-16-survey-reading-pack.md) · [阅读工作流](WORKFLOW.md) · [研究方向图](research/direction-map.md) · [仓库使用说明](docs/repository-guide.md) · [BibTeX](references/library.bib)
+
+新增方向雷达（2026-12-17）：[大小模型协同学习](research/large-small-colearning.md) · [RSI 与 Auto Research](research/rsi-auto-research.md) · [研究方向目录](research/README.md)
 
 > [!NOTE]
 > 论文状态表示本人阅读进度，Evidence 表示笔记实际核对材料的深度；AI 辅助导读不等于本人已经读过。
 
 ## 📣 Updates
+
+- **2026-12** — 新增两个关注方向：**大小模型协同学习（LS）** 与 **RSI 与 Auto Research（RA）**；建立方向雷达并收录 17 篇代表论文的摘要级导读。
 
 - **2026-10** — 阅读与知识记录优先；历史分析保留，实验独立于阅读生命周期。
 
@@ -36,6 +40,8 @@ A personal paper reading and knowledge recording system for AI agents.
   - [Reflection and Epistemic Agency](#reflection-and-epistemic-agency)
 - [Cross-Cutting Agent Self-Improvement](#-cross-cutting-agent-self-improvement)
   - [Recursive Self-Improving Agents](#recursive-self-improving-agents)
+- [Large and Small Model Co-Learning](#-large-and-small-model-co-learning)
+- [RSI and Auto Research](#-rsi-and-auto-research)
 - [Reading Status](#-reading-status)
 - [Add a Paper](#-add-a-paper)
 
@@ -119,13 +125,103 @@ A personal paper reading and knowledge recording system for AI agents.
 
 ## 🧬 Cross-Cutting Agent Self-Improvement
 
-收录连接持续适应、元层控制与 Agent 工作流演化的跨方向研究。
+收录连接持续适应、元层控制与 Agent 工作流演化的跨方向研究。RSI 的专门地图与最新进展见 [RSI 与 Auto Research](research/rsi-auto-research.md)。
 
 ### Recursive Self-Improving Agents
 
 - **arXiv 2026** — [Mendel Gödel Machine: Recursive Self-Improving Coding Agents via Comparative Evolution](https://arxiv.org/abs/2608.07645), Changzhi Liu et al.<br>
   MGM 利用同一 Agent 跨任务以及不同谱系 Agent 之间的比较证据，指导编码 Agent 递归修改自身工作流。<br>
   [Project](https://reallcz.github.io/MGM/) · [Code](https://github.com/RealLcz/MGM) · [Reading note](notes/cross-cutting/mendel-godel-machine.md) · `X-001`
+
+## 🔗 Large and Small Model Co-Learning
+
+关注大语言模型与领域小模型之间的双向知识迁移、推理时协同与训练时闭环，以及隐私、模型安全和算力约束。方向地图与最新进展见 [大小模型协同学习方向雷达](research/large-small-colearning.md)。
+
+### Surveys and Positions
+
+- **arXiv 2026 (v2)** — [Towards Harnessing the Collaborative Power of Large and Small Models for Domain Tasks](https://arxiv.org/abs/2504.17421), Yang Liu et al.<br>
+  以向下迁移、向上迁移和推理时协同三类信息流建立综述地图，聚焦私有领域与跨参与方约束。<br>
+  [Resources](https://github.com/KejiaZhang-Robust/Awesome-LM-SM-Domain-Collaboration) · [Reading note](notes/large-small-colearning/lm-sm-domain-collaboration-survey.md) · `LS-001`
+
+- **arXiv 2026 (v3)** — [Small Language Models are the Future of Agentic AI](https://arxiv.org/abs/2506.02153), Peter Belcak et al.<br>
+  NVIDIA 立场论文：SLM 足够强且更经济，异质多模型 Agent 是自然形态。<br>
+  [Resources](https://research.nvidia.com/labs/lpr/slm-agents) · [Reading note](notes/large-small-colearning/slm-future-agentic-ai.md) · `LS-007`
+
+### Coordination and Knowledge Transfer
+
+- **ACL 2026 Findings** — [Tandem: Riding Together with Large and Small Language Models for Efficient Reasoning](https://arxiv.org/abs/2604.23623), Zichuan Fu et al.<br>
+  LLM 作为协调者输出少量关键推理提示，SLM 完成完整推理，并以成本感知的停止机制控制 LLM 生成量。<br>
+  [Code](https://github.com/Applied-Machine-Learning-Lab/ACL2026_Tandem) · [Reading note](notes/large-small-colearning/tandem.md) · `LS-002`
+
+- **ICML 2026** — [MCCE: A Framework for Multi-LLM Collaborative Search in Discrete Spaces with Similarity-Filtered Preference Learning](https://arxiv.org/abs/2510.06270), Nian Ran et al.<br>
+  冻结闭源 LLM 与可训练轻量小模型共享轨迹记忆、用 RL 逐步强化小模型，在离散优化中共同探索。<br>
+  [Reading note](notes/large-small-colearning/mcce.md) · `LS-003`
+
+- **AAAI 2026** — [Collaborative Enhancement of Large and Small Models for Question Answering via Dual Knowledge Transfer](https://ojs.aaai.org/index.php/AAAI/article/view/40652), Shaofei Wang et al.<br>
+  小模型以答案和置信度提示大模型（small4large），大模型再蒸馏、判断与反思小模型（large4small），交替迭代。<br>
+  [DOI](https://doi.org/10.1609/aaai.v40i40.40652) · [Reading note](notes/large-small-colearning/dual-knowledge-transfer-qa.md) · `LS-004`
+
+- **arXiv 2026** — [CORE: Collaborative Reasoning via Cross Teaching](https://arxiv.org/abs/2601.21600), Kshitij Mishra et al.<br>
+  训练时让失败模型借助成功同侪的提示“被救回”，把同侪差异转成学习信号（同规模 3B+4B 小模型对）。<br>
+  [Reading note](notes/large-small-colearning/core-cross-teaching.md) · `LS-005`
+
+### Domain Small Models
+
+- **arXiv 2026** — [Sumeru-4B: Pushing the Frontier of Scientific Reasoning at 4B Scale](https://arxiv.org/abs/2612.22238), Shengji Tang et al.<br>
+  4B 科学推理小模型：熵正则 on-policy 蒸馏保留探索，再以领域 RL 教师做多教师蒸馏。<br>
+  [Reading note](notes/large-small-colearning/sumeru-4b.md) · `LS-006`
+
+## 🧭 RSI and Auto Research
+
+关注递归自我改进（RSI）和自动化 AI 研究的可验证进展：从自我修改 harness、自动研究发现到评测与治理。方向地图与最新进展见 [RSI 与 Auto Research 方向雷达](research/rsi-auto-research.md)。
+
+### Surveys and Taxonomies
+
+- **arXiv 2026** — [Recursive Self-Improvement in AI: From Bounded Self-Refinement to Autonomous Research Loops](https://arxiv.org/abs/2607.07663), Mingguang Chen et al.<br>
+  1,250 篇文献的两轴分类（改什么 × 闭环程度），把 bounded self-refinement 与开放式 RSI 区分开。<br>
+  [Reading note](notes/rsi-auto-research/rsi-survey.md) · `RA-001`
+
+- **arXiv 2026** — [AutoResearch AI: Towards AI-Powered Research Automation for Scientific Discovery](https://arxiv.org/abs/2605.23204), Guiyao Tie et al.<br>
+  定义 AutoResearch 工作流谱系，沿五个工作流条件与五个评价维度梳理。<br>
+  [Reading note](notes/rsi-auto-research/autoresearch-ai-survey.md) · `RA-009`
+
+- **arXiv 2026** — [Autonomous Research Agents: A Survey of AI Scientists and the Verification Gap](https://arxiv.org/abs/2608.05179), Tianyu Ding et al.<br>
+  编码 24 个可运行系统，指出代码易得而可复现、可验证的声明仍然稀缺。<br>
+  [Reading note](notes/rsi-auto-research/autonomous-research-agents-survey.md) · `RA-010`
+
+### Self-Improvement Systems
+
+- **arXiv 2026** — [Hyperagents](https://arxiv.org/abs/2603.19461), Jenny Zhang et al.<br>
+  把 task agent 与 meta agent 合成一个可编辑程序，让“如何产生改进”本身也可被改进（DGM-H）。<br>
+  [Code](https://github.com/facebookresearch/Hyperagents) · [Reading note](notes/rsi-auto-research/hyperagents.md) · `RA-006`
+
+- **arXiv 2026** — [Recursive self-improvement of AI research agents](https://arxiv.org/abs/2609.26457), Dhruv Srikanth et al.<br>
+  AIDE² 在 8 天无人值守运行中先后自我改写七次，并在四个留出基准上迁移（作者报告）。<br>
+  [Reading note](notes/rsi-auto-research/aide-squared.md) · `RA-005`
+
+### Automated Research Systems
+
+- **Nature 2026** — [Towards end-to-end automation of AI research](https://www.nature.com/articles/s41586-026-10265-5), Chris Lu et al.<br>
+  The AI Scientist 端到端生成想法、代码、实验、手稿与评审；生成手稿通过一个顶会 workshop 的首轮评审（接收率 70%）。<br>
+  [Reading note](notes/rsi-auto-research/ai-scientist-nature.md) · `RA-003`
+
+- **Nature 2026** — [Accelerating scientific discovery with Co-Scientist](https://www.nature.com/articles/s41586-026-10644-y), Juraj Gottweis et al.<br>
+  基于 Gemini 的多 Agent 假设生成系统，用辩论和锦标赛演化提升假设，并在三个生物医学场景中验证。<br>
+  [Reading note](notes/rsi-auto-research/co-scientist-nature.md) · `RA-004`
+
+### Measurement and Critical Evidence
+
+- **arXiv 2026** — [Waiting for Gödel: Do Self-Improving Agents Improve at Improving?](https://arxiv.org/abs/2612.06167), Anja Surina et al.<br>
+  区分 editor 与 target；自我修改提高任务分，但进化后的 editor 并不稳定地更会改。<br>
+  [Reading note](notes/rsi-auto-research/waiting-for-godel.md) · `RA-002`
+
+- **arXiv 2026** — [Can AI agents conduct open-ended AI research? Early evidence from two case studies](https://arxiv.org/abs/2607.27191), Peter Kirgis et al.<br>
+  两篇未发表论文的“影子评估”：Agent 能完成工程，但未能推进核心问题。<br>
+  [Reading note](notes/rsi-auto-research/shadow-evaluations.md) · `RA-007`
+
+- **arXiv 2026** — [Recursive Criticality of AI Self-Improvement](https://arxiv.org/abs/2609.00137), Mikhail Burtsev.<br>
+  给出递归再生数 R_AI：反馈强度 vs 研究前沿变难速度，区分自我放大与一般快速增长。<br>
+  [Code](https://github.com/burtsev/recursive-criticality-ai) · [Reading note](notes/rsi-auto-research/recursive-criticality.md) · `RA-008`
 
 ## 🏷 Reading Status
 
