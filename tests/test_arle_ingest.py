@@ -723,10 +723,17 @@ class MigrationUpgradeTests(unittest.TestCase):
             connection.close()
 
         versions = [item.version for item in discover_migrations()]
-        # T12 appends 0011_passage_search after the T06 and T10 migrations.
-        self.assertEqual(versions[:2], ["0001", "0010"])
-        self.assertEqual(discover_migrations()[1].name, "0010_passages")
-        self.assertEqual(discover_migrations()[-1].name, "0011_passage_search")
+        # T12 appends 0011_passage_search; T07 appends 0020_repo_import.
+        self.assertEqual(versions, ["0001", "0010", "0011", "0020"])
+        self.assertEqual(
+            [item.name for item in discover_migrations()],
+            [
+                "0001_initial",
+                "0010_passages",
+                "0011_passage_search",
+                "0020_repo_import",
+            ],
+        )
 
         connection = open_database(str(self.db))
         try:
@@ -737,9 +744,14 @@ class MigrationUpgradeTests(unittest.TestCase):
                 )
             ]
             self.assertEqual(
-                ledger[:2], [("0001", "0001_initial"), ("0010", "0010_passages")]
+                ledger,
+                [
+                    ("0001", "0001_initial"),
+                    ("0010", "0010_passages"),
+                    ("0011", "0011_passage_search"),
+                    ("0020", "0020_repo_import"),
+                ],
             )
-            self.assertEqual(ledger[2:], [("0011", "0011_passage_search")])
             tables = {
                 row[0]
                 for row in connection.execute(

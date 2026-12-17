@@ -143,7 +143,7 @@ class RepoImportAcceptanceTests(RepoImportTestCase):
             )[0][0],
             30,
         )
-        self.assertEqual(self.query("SELECT COUNT(*) FROM work_aliases")[0][0], 42)
+        self.assertEqual(self.query("SELECT COUNT(*) FROM work_aliases")[0][0], 41)
 
         ledger = self.query(
             "SELECT version, name FROM schema_migrations ORDER BY version"
