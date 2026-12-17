@@ -47,6 +47,10 @@ OPENAPI_VERSION = "3.1.0"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 MAX_BODY_BYTES = 1024 * 1024
+# A bounded discard lets an ordinary client finish sending an over-limit body
+# before the 413 response; without it Windows can abort the connection before
+# the client reads the response.  The JSON limit itself is still MAX_BODY_BYTES.
+_MAX_DRAIN_BYTES = 16 * MAX_BODY_BYTES
 
 _NOT_FOUND_CODES = frozenset(
     {"work_not_found", "research_run_not_found", "claim_not_found", "evidence_not_found"}
@@ -770,6 +774,7 @@ class ArleRequestHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "ARLE-HTTP/1.0"
     sys_version = ""
+    timeout = 30
 
     def log_message(self, format, *args):  # noqa: A002 - required stdlib signature
         """Keep request logs quiet; the server deliberately never logs bodies."""
@@ -816,9 +821,40 @@ class ArleRequestHandler(BaseHTTPRequestHandler):
         }
         code = codes.get(status, "http_error")
         try:
+            if not hasattr(self, "_body_consumed"):
+                self._body_consumed = False
+            self._drain_unread_body()
             text = message or HTTPStatus(status).phrase
             self._send_error_envelope(status, code, text)
         except Exception:
+            pass
+
+    def _drain_unread_body(self) -> None:
+        """Discard a bounded, not-yet-read request body before closing.
+
+        Closing a socket with unread request bytes can reset the connection
+        before the client reads the error response.  Draining up to a fixed cap
+        keeps ordinary oversized requests able to see the 413; larger senders
+        are still bounded and the JSON body limit remains MAX_BODY_BYTES.
+        """
+        if getattr(self, "_body_consumed", True):
+            return
+        self._body_consumed = True
+        headers = getattr(self, "headers", None)
+        length_header = headers.get("Content-Length") if headers is not None else None
+        if length_header is None:
+            return
+        text = length_header.strip()
+        if not text.isdigit():
+            return
+        remaining = min(int(text), _MAX_DRAIN_BYTES)
+        try:
+            while remaining > 0:
+                chunk = self.rfile.read(min(65536, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+        except (OSError, ValueError):
             pass
 
     # -- request helpers --------------------------------------------------
@@ -840,11 +876,13 @@ class ArleRequestHandler(BaseHTTPRequestHandler):
         if transfer_encoding and transfer_encoding.strip().lower() != "identity":
             raise HttpError(400, "invalid_request", "Transfer-Encoding is not supported; send Content-Length.")
         raw = self.rfile.read(length)
+        self._body_consumed = True
         if len(raw) != length:
             raise HttpError(400, "incomplete_body", "Request body is shorter than Content-Length.")
         return _parse_json_object(raw)
 
     def _handle(self, method: str) -> None:
+        self._body_consumed = False
         try:
             parsed = urlsplit(self.path)
             if parsed.query:
@@ -888,13 +926,17 @@ class ArleRequestHandler(BaseHTTPRequestHandler):
                 return
             raise HttpError(404, "not_found", "No API route matches this path.")
         except HttpError as exc:
+            self._drain_unread_body()
             self._send_error_envelope(exc.status, exc.code, exc.message, headers=exc.headers)
         except ArleError as exc:
+            self._drain_unread_body()
             status = 404 if exc.code in _NOT_FOUND_CODES else 400
             self._send_error_envelope(status, exc.code, exc.message)
         except sqlite3.Error as exc:
+            self._drain_unread_body()
             self._send_error_envelope(500, "database_error", str(exc))
         except Exception as exc:  # noqa: BLE001 - one envelope for any unexpected failure
+            self._drain_unread_body()
             self._send_error_envelope(500, "internal_error", "%s: %s" % (type(exc).__name__, exc))
 
     @staticmethod
