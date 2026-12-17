@@ -10,12 +10,13 @@ from __future__ import annotations
 import json
 import math
 import sqlite3
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 from ..errors import ArleError
 from ..providers.generation import DATA_END, DATA_START, GenerationLimits
-from ..retrieval.bm25 import DEFAULT_K, search_passages
+from ..retrieval.bm25 import DEFAULT_K, MAX_K, search_passages
 from ..document_store import get_passage
 
 ASSESSMENT = "unverified"
@@ -504,6 +505,35 @@ def _retrieve_passages(connection: sqlite3.Connection, question: str, work_id: s
     return search, passages
 
 
+def _validate_limits(limits: ExtractionLimits) -> None:
+    if (
+        isinstance(limits.k, bool)
+        or not isinstance(limits.k, int)
+        or not 1 <= limits.k <= MAX_K
+    ):
+        raise ArleError("invalid_k", f"k must be an integer between 1 and {MAX_K}")
+    if (
+        isinstance(limits.max_tokens, bool)
+        or not isinstance(limits.max_tokens, int)
+        or limits.max_tokens < 1
+    ):
+        raise ArleError("invalid_max_tokens", "max_tokens must be a positive integer")
+    timeout = limits.timeout_seconds
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not math.isfinite(float(timeout))
+        or float(timeout) <= 0
+    ):
+        raise ArleError("invalid_timeout", "timeout must be a positive finite number of seconds")
+    if (
+        isinstance(limits.max_calls, bool)
+        or not isinstance(limits.max_calls, int)
+        or limits.max_calls < 0
+    ):
+        raise ArleError("invalid_max_calls", "max_calls must be a non-negative integer")
+
+
 def extract_claims(
     connection: sqlite3.Connection,
     question: str,
@@ -513,19 +543,83 @@ def extract_claims(
     limits: ExtractionLimits | None = None,
 ) -> ExtractionOutcome:
     """Extract candidate claims from the top-k BM25 passages of one Work."""
+    if not isinstance(question, str) or not question.strip():
+        raise ArleError("invalid_question", "question must be a non-empty string")
+    if not isinstance(work_id, str) or not work_id.strip():
+        raise ArleError("invalid_work_id", "work_id must be a non-empty string")
     limits = limits or ExtractionLimits()
+    _validate_limits(limits)
     question = question.strip()
     work_id = work_id.strip()
+
+    if (
+        connection.execute(
+            "SELECT 1 FROM works WHERE work_id = ?", (work_id,)
+        ).fetchone()
+        is None
+    ):
+        raise ArleError("work_not_found", f"No Work with work_id {work_id!r}")
+
     search, passages = _retrieve_passages(connection, question, work_id, limits.k)
+    if not search.hits:
+        raise ArleError(
+            "no_passages",
+            "No active-version passage matched this question for the Work; "
+            "ingest a document and use terms from its text.",
+        )
+
     prompt = build_extraction_prompt(question, work_id, passages)
     prompt_tokens = estimate_tokens(prompt)
+    if prompt_tokens >= limits.max_tokens:
+        raise ArleError(
+            "budget_exhausted",
+            f"Prompt estimate {prompt_tokens} already reaches the "
+            f"max_tokens budget {limits.max_tokens}; raise --max-tokens or --k.",
+        )
+    if limits.max_calls < 1:
+        raise ArleError(
+            "budget_exhausted",
+            "The max_calls budget of 0 does not allow the one required provider call.",
+        )
+
     provider_limits = GenerationLimits(
         max_tokens=limits.max_tokens - prompt_tokens,
         timeout_seconds=limits.timeout_seconds,
         max_calls=limits.max_calls,
     )
-    raw = provider.generate_json(prompt, EXTRACTION_SCHEMA, provider_limits)
+    started = time.monotonic()
+    try:
+        raw = provider.generate_json(prompt, EXTRACTION_SCHEMA, provider_limits)
+    except ArleError:
+        raise
+    except TimeoutError:
+        raise ArleError(
+            "provider_timeout",
+            f"The provider call timed out after {limits.timeout_seconds} seconds.",
+        ) from None
+    except Exception as exc:  # provider failures must stay in the envelope
+        raise ArleError(
+            "provider_error",
+            f"The extraction provider failed: {type(exc).__name__}: {exc}",
+        ) from None
+    elapsed = time.monotonic() - started
+    if elapsed > limits.timeout_seconds:
+        raise ArleError(
+            "provider_timeout",
+            f"The provider call took {elapsed:.3f}s, over the "
+            f"{limits.timeout_seconds}s timeout budget.",
+        )
+    if not isinstance(raw, str):
+        raise ArleError(
+            "invalid_provider_json", "A provider must return JSON text as a string"
+        )
     response_tokens = estimate_tokens(raw)
+    if prompt_tokens + response_tokens > limits.max_tokens:
+        raise ArleError(
+            "budget_exhausted",
+            f"Prompt estimate {prompt_tokens} plus response estimate "
+            f"{response_tokens} exceeds the max_tokens budget {limits.max_tokens}.",
+        )
     text_by_id = {passage.passage_id: passage.text for passage in passages}
     claims = _parse_provider_payload(
         raw, allowed_ids=set(text_by_id), text_by_id=text_by_id
