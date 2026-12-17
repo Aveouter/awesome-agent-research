@@ -310,4 +310,3 @@ python -m arle --db "$tmp/arle.sqlite" get-evidence --evidence-id "<passage_id>"
 - `evidence_checks` / `claim_evidence` 只保留每 claim 的最新核验，没有历史表、失效传播或缓存；
   不做并发写者压力测试；未实机验证 Windows 以外系统。
 - 本票不改人工状态、笔记或历史 artifacts，不写 Git，不访问网络或 `D:\paper` 的真实数据。
-

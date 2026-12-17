@@ -1170,4 +1170,3 @@ __all__ = [
     "validate_verification_request",
     "verify_claim",
 ]
-

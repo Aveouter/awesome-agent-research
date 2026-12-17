@@ -77,4 +77,3 @@ CREATE TABLE evidence_checks (
 CREATE INDEX evidence_checks_claim_id_idx ON evidence_checks (claim_id);
 CREATE INDEX evidence_checks_evidence_id_idx ON evidence_checks (evidence_id);
 """
-

@@ -104,4 +104,3 @@ def handle_get_evidence(args) -> CommandResult:
     with use_database(args.db) as connection:
         data = get_evidence(connection, args.evidence_id)
     return success(data)
-
