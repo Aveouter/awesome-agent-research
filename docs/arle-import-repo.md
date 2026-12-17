@@ -180,6 +180,6 @@ python -m arle --db "$tmp/arle.sqlite" import-repo --repo .   # registered: 0, u
 - 只支持当前仓库的 8 列 `papers.md` 表格与 UTF-8 文本；不解析正文、不导入状态/Evidence/笔记内容。
 - 导入是严格幂等 insert-or-verify：已存在但数据不完全相同的 Work 会报冲突，不自动更新；
   如需变更可另建/清理本地 DB 后重导（Git 文件从不被回写）。
-- 不导出 BibTeX/CSL-JSON（T17）；`work_citations.bibtex` 只保存原始条目供后续渲染。
+- T07 不导出 BibTeX/CSL-JSON；`work_citations.bibtex` 只保存原始条目供后续渲染。T17 的只读导出契约见 [render-citations 契约](arle-render-citations.md)。
 - 需要仓库携带自己的 `workflow.py` 校验器；不在本票复制一套完整仓库校验规则。
 - 变更只在临时目录测试；未在 CI 之外验证其它宿主系统/并发多写者压力。
