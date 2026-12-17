@@ -800,7 +800,7 @@ class ResearchContractTests(ResearchTestBase):
                 )
             ]
             self.assertEqual(
-                versions, ["0001", "0010", "0011", "0020", "0021", "0022"]
+                versions, ["0001", "0010", "0011", "0020", "0021", "0022", "0023"]
             )
             names = {
                 row[0]

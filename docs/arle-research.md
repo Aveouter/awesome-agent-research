@@ -4,6 +4,9 @@
 范围：从本地 Research Question 出发，固定 local search → 显式 `--external` 的 OpenAlex discover/citation →
 active-passage BM25 → T14 extract → T15 verify → T16 compare → T17 render citations。
 非目标：真实模型质量、自动注册外部候选、Git/人工笔记写入、HTTP/MCP 服务、自动恢复/重跑队列。
+T22 在其上增加 job 层（断点恢复、合作取消、幂等 key、阶段 checkpoint 与 lease），见
+`docs/arle-runs.md`；本文件的 T18 单次契约仍适用，job 驱动的取消会额外产生
+`execution.stop_reason = "cancelled"`。
 
 ## 1. CLI 与 T06 envelope
 
@@ -13,7 +16,7 @@ python -m arle --db /path/outside/repo/arle.sqlite research \
   --max-papers 5 --max-calls 8
 
 python -m arle --db /path/outside/repo/arle.sqlite get-research-run --run-id RUN_ID
-python -m arle --db /path/outside/repo/arle.sqlite get-run --run-id RUN_ID   # 同一 handler 的别名
+python -m arle --db /path/outside/repo/arle.sqlite get-run --run-id RUN_ID   # T22 job view（含 T18 run/package/artifacts）
 ```
 
 - 沿用 T06：`--db PATH` 必须位于子命令之前或在 `ARLE_DB` 中；stdout 只有一个 UTF-8 T06 JSON envelope。
@@ -228,9 +231,10 @@ git diff --check
 - 没有真实模型的 live smoke；CI 没有付费/网络测试。默认 fake verifier 始终拒答（insufficient），
   所以真实 CLI 的 supported 需要注入独立 verifier provider（当前 T15 只提供 fake CLI）；这不是
   本票新增的能力。
-- 没有异步队列、取消、断点恢复或跨 run 的增量缓存；相同 question 再次运行会新建 run 并重做
-  provider 调用，只有 T15 claims 本身按 claim_id upsert。run 写入与已提交的 T15 claims 不是同一个
-  SQLite 事务（T15 自己 commit），持久化故障时可能已留下 claim 行。
+- 没有异步队列或跨 run 的增量缓存；没有 `--idempotency-key` 的相同 question 再次运行会新建
+  run 并重做 provider 调用，只有 T15 claims 本身按 claim_id upsert。T22 的幂等、resume、
+  cancel、stage checkpoint 与 lease 见 `docs/arle-runs.md`。run 写入与已提交的 T15 claims
+  不是同一个 SQLite 事务（T15 自己 commit），持久化故障时可能已留下 claim 行。
 - 不把 external discovery 候选自动注册/导入/摄取，也不从 citation edge 推断支持或反证。
   external alias 只认 canonical `openalex:...`；discover/citation 的网络重试语义沿用 T08/T13。
 - 比较仅覆盖本 run 的 claims；不把历史 claims 自动混入。没有自动重新规划多个 gap 子问题或
