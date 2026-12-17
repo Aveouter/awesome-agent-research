@@ -82,6 +82,15 @@ class _CancelReplayMiss(BaseException):
     """A cancel replay needed a provider call that was never checkpointed."""
 
 
+class _LeaseLostSignal(BaseException):
+    """Abort a T18 attempt after its lease token is fenced out.
+
+    This derives from BaseException on purpose: T14/T15 turn ordinary
+    exceptions and ArleError from a provider into provider warnings and then
+    persist their result.  A stale worker must not reach that persistence.
+    """
+
+
 class _CancelReplayGate:
     """Let a cancelled replay consume recorded outputs, then stop.
 
@@ -203,6 +212,88 @@ def _cancel_requested(connection: sqlite3.Connection, run_id: str) -> bool:
         "SELECT cancel_requested FROM research_jobs WHERE run_id = ?", (run_id,)
     ).fetchone()
     return bool(row is not None and row[0])
+
+
+def _ensure_lease(connection, run_id: str, lease_token: str) -> None:
+    """Raise a non-swallowable fence signal unless this worker owns the run."""
+
+    row = connection.execute(
+        "SELECT state, lease_token FROM research_jobs WHERE run_id = ?",
+        (run_id,),
+    ).fetchone()
+    if row is None or row[0] != "running" or row[1] != lease_token:
+        raise _LeaseLostSignal(
+            "The lease for research run %r is no longer held by this worker."
+            % run_id,
+        )
+
+
+def _cancel_or_lease_lost(connection, run_id: str, lease_token: str) -> bool:
+    _ensure_lease(connection, run_id, lease_token)
+    return _cancel_requested(connection, run_id)
+
+
+_WRITE_SQL_PREFIXES = ("INSERT", "UPDATE", "DELETE", "REPLACE")
+
+
+class _FencedConnection:
+    """Connection proxy that fences every T18 write on the current lease.
+
+    verify_claim starts its claim/evidence transaction with BEGIN IMMEDIATE.
+    The proxy checks the lease token immediately after that lock is acquired;
+    no other worker can change the token until the transaction ends.  Plain
+    inserts such as _persist_run get the same implicit BEGIN IMMEDIATE +
+    check.  A mismatch rolls the transaction back and raises the BaseException
+    fence signal so T14/T15's provider-error handling cannot swallow it.
+    """
+
+    def __init__(self, connection, run_id: str, lease_token: str) -> None:
+        self._connection = connection
+        self._run_id = run_id
+        self._lease_token = lease_token
+
+    def __getattr__(self, name):
+        return getattr(self._connection, name)
+
+    def _check_lease(self) -> None:
+        _ensure_lease(self._connection, self._run_id, self._lease_token)
+
+    def _begin_immediate(self) -> None:
+        self._connection.execute("BEGIN IMMEDIATE")
+        try:
+            self._check_lease()
+        except BaseException:
+            self._connection.rollback()
+            raise
+
+    def _before_write(self) -> None:
+        if not self._connection.in_transaction:
+            self._begin_immediate()
+            return
+        try:
+            self._check_lease()
+        except BaseException:
+            self._connection.rollback()
+            raise
+
+    def execute(self, sql: str, params=()):
+        upper = sql.lstrip().upper()
+        if upper.startswith("BEGIN IMMEDIATE"):
+            cursor = self._connection.execute(sql, params)
+            try:
+                self._check_lease()
+            except BaseException:
+                self._connection.rollback()
+                raise
+            return cursor
+        if upper.startswith(_WRITE_SQL_PREFIXES):
+            self._before_write()
+        return self._connection.execute(sql, params)
+
+    def executemany(self, sql: str, parameters):
+        if sql.lstrip().upper().startswith(_WRITE_SQL_PREFIXES):
+            self._before_write()
+        return self._connection.executemany(sql, parameters)
 
 
 def _acquire_lease(
@@ -538,8 +629,7 @@ class _CheckpointedProvider:
                 or job["lease_token"] != self.lease_token
             ):
                 connection.rollback()
-                raise ArleError(
-                    "run_lease_lost",
+                raise _LeaseLostSignal(
                     "The lease for research run %r is no longer held by this worker."
                     % self.run_id,
                 )
@@ -589,6 +679,7 @@ class _CheckpointedProvider:
         }
 
     def generate_json(self, prompt, schema, limits):
+        _ensure_lease(self.connection, self.run_id, self.lease_token)
         input_sha256 = _sha256(prompt)
         cached = _one(
             self.connection,
@@ -620,6 +711,7 @@ class _CheckpointedProvider:
             )
         started = time.monotonic()
         raw = self.inner.generate_json(prompt, schema, limits)
+        _ensure_lease(self.connection, self.run_id, self.lease_token)
         elapsed_ms = int(round((time.monotonic() - started) * 1000))
         if not isinstance(raw, str):
             # The T14/T15 validators reject non-JSON text as a provider error.
@@ -792,7 +884,7 @@ def _finalize_cancel(
         **shared,
     )
     outcome = run_research(
-        connection,
+        _FencedConnection(connection, job["run_id"], lease_token),
         request["question"],
         limits=limits,
         extraction_provider=extraction_step,
@@ -882,7 +974,7 @@ def _run_job(
             stage="verify", inner=verification_provider, **shared
         )
         outcome = run_research(
-            connection,
+            _FencedConnection(connection, run_id, token),
             request["question"],
             limits=limits,
             extraction_provider=extraction_step,
@@ -892,10 +984,13 @@ def _run_job(
             external=bool(request["external"]),
             clock=clock,
             now=now,
-            cancellation=lambda: _cancel_requested(connection, run_id),
+            cancellation=lambda: _cancel_or_lease_lost(connection, run_id, token),
             run_id=run_id,
         )
         return _finish_job(connection, run_id, token, outcome, now())
+    except _LeaseLostSignal as exc:
+        _mark_interrupted(connection, run_id, token, exc, now())
+        raise ArleError("run_lease_lost", str(exc)) from None
     except BaseException as exc:
         _mark_interrupted(connection, run_id, token, exc, now())
         raise
@@ -1150,6 +1245,9 @@ def cancel_research_job(
             now=now,
             clock=clock,
         )
+    except _LeaseLostSignal as exc:
+        _mark_interrupted(connection, wanted, token, exc, now())
+        raise ArleError("run_lease_lost", str(exc)) from None
     except BaseException as exc:
         _mark_interrupted(connection, wanted, token, exc, now())
         raise

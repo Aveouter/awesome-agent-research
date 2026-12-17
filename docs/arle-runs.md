@@ -114,6 +114,16 @@ run_lease_lost，不能写入重复 ordinal 或同名 input hash 的 stage。每
 续租；正常结束/中断/取消终态清空 lease。硬崩后 lease 仍在，expires_at 到期前其他
 worker 会得到 run_lease_held，到期后可以接管。
 
+围栏不只保护 stage 表：run_research 得到的连接是 lease-fenced 代理。verify_claim 的
+BEGIN IMMEDIATE 事务在拿到写锁后立即校验 state='running' 且 lease_token 仍是本 worker，
+不符则 rollback 并抛出继承自 BaseException 的围栏信号；该信号故意绕过 T14/T15 把
+provider 异常转成 warning 的 except 分支，所以不会进入 `_persist` 改写 claims/evidence。
+`_persist_run` 的 research_runs/artifacts 插入同样先 BEGIN IMMEDIATE 再校验；cache 命中
+在返回 recorded 输出之前也检查 lease，失去 lease 的 stale worker 既不能重放落盘也不能
+写最终 package。失效最终以 ArleError('run_lease_lost') 返回给该 worker 的调用者。expired
+lease 被新 worker 接管并完成后，旧 worker 的 release 不能改动新 worker 的 claims,
+evidence, checkpoint 或 package（见第 8 节回归测试）。
+
 ## 6. 取消（cooperative）
 
 - cancel 一个正在 running 且 lease 有效的 job：只设 cancel_requested=1 并返回当前
@@ -157,7 +167,7 @@ python scripts/check_git_boundary.py --staged
 git diff --check
 ```
 
-tests/test_arle_runs.py 共 12 个用例，全部使用临时目录和 T18 的合成 fixture / fake
+tests/test_arle_runs.py 共 14 个用例，全部使用临时目录和 T18 的合成 fixture / fake
 provider，覆盖：
 
 - CLI get-run / resume / cancel 注册与 research --idempotency-key；空/未知 run_id
@@ -181,6 +191,14 @@ provider，覆盖：
 - 两 worker 抢同一 interrupted run：worker A 持 lease 阻塞在 verify 时，worker B
   得 run_lease_held 且零 provider call；释放后只有 A 完成，最终 4 条 stage、1 条
   research_runs 行。
+- 过期 lease 接管回归：A 用 lease_seconds=10, 注入 lease_clock，阻塞在 verify；把
+  lease clock 推过 10 后 B 以新 lease 接管并 completed（claims 全 supported），再释放 A。
+  A 的调用得到 ArleError('run_lease_lost')；之后 claims/evidence/claim_evidence/
+  evidence_checks/job/run/stage 全表快照与 B 完成后完全相同（无 unverified 覆盖、
+  无重复 research_runs、无新 stage），job 仍 state=completed、lease=None。
+- 第二道围栏：A 在 verify checkpoint 写入后经 failpoint 暂停（尚未到 verify_claim._persist），
+  lease 过期、B 接管完成；释放 A 后其 _persist 的 BEGIN IMMEDIATE 被 fence 拒绝，
+  claims/evidence 等全表快照仍与 B 完成后相同，A 得 ArleError('run_lease_lost')。
 - 直接调用 T18 run_research（无 job 行）的旧 run 仍可用 get-run 读。
 
 ## 9. 边界与非目标

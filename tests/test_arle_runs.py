@@ -63,6 +63,24 @@ def _sha(text):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _job_state_snapshot(connection):
+    """All mutable T18/T22 rows a stale lease must leave untouched."""
+
+    queries = {
+        "claims": "SELECT * FROM claims ORDER BY claim_id",
+        "evidence": "SELECT * FROM evidence ORDER BY evidence_id",
+        "claim_evidence": "SELECT * FROM claim_evidence ORDER BY claim_id, ordinal",
+        "evidence_checks": "SELECT * FROM evidence_checks ORDER BY claim_id, evidence_id, check_name",
+        "job": "SELECT * FROM research_jobs ORDER BY run_id",
+        "runs": "SELECT run_id, stop_reason FROM research_runs ORDER BY run_id",
+        "stages": "SELECT * FROM research_job_stages ORDER BY ordinal",
+    }
+    return {
+        name: [tuple(row) for row in connection.execute(sql).fetchall()]
+        for name, sql in queries.items()
+    }
+
+
 class InjectedCrash(BaseException):
     """Raised by a failpoint to simulate an abrupt worker crash."""
 
@@ -616,6 +634,196 @@ class RunControlTests(ResearchTestBase):
                 connection.execute("SELECT COUNT(*) FROM research_job_stages").fetchone()[0],
                 4,
             )
+        finally:
+            connection.close()
+
+    def test_expired_lease_takeover_is_fenced_against_a_stale_worker(self):
+        fixture, provider, verifier, detail, _seen = self.interrupt_after_first_extract()
+        run_id = detail["run_id"]
+        lease_now = [0.0]
+        blocking = BlockingVerifier()
+        result = {}
+
+        def lease_clock():
+            return lease_now[0]
+
+        state_snapshot = _job_state_snapshot
+
+
+        def worker_a():
+            connection = open_database(str(self.db))
+            try:
+                result["a"] = resume_research_job(
+                    connection,
+                    run_id,
+                    extraction_provider=provider,
+                    verification_provider=blocking,
+                    lease_owner="worker-a",
+                    lease_seconds=10.0,
+                    lease_clock=lease_clock,
+                )
+            except BaseException as exc:
+                result["a_error"] = exc
+            finally:
+                connection.close()
+
+        thread = threading.Thread(target=worker_a, name="stale-lease-worker")
+        thread.start()
+        connection_b = open_database(str(self.db))
+        try:
+            self.assertTrue(blocking.entered.wait(15), "worker-a did not reach verify")
+            lease_now[0] = 11.0  # expiry is 10.0, so worker-b may take over
+            outcome_b = resume_research_job(
+                connection_b,
+                run_id,
+                extraction_provider=FixtureExtractionProvider(fixture["specs"]),
+                verification_provider=FixtureVerifierProvider(),
+                lease_owner="worker-b",
+                lease_seconds=10.0,
+                lease_clock=lease_clock,
+            )
+            self.assertEqual(
+                outcome_b.package["execution"]["stop_reason"], "completed"
+            )
+            held_by_b = get_research_job(connection_b, run_id)
+            self.assertEqual(held_by_b["state"], "completed")
+            self.assertEqual(held_by_b["lease"], None)
+            before_release = state_snapshot(connection_b)
+            self.assertEqual(
+                connection_b.execute(
+                    "SELECT COUNT(*) FROM claims WHERE assessment = 'unverified'"
+                ).fetchone()[0],
+                0,
+            )
+            self.assertEqual(
+                connection_b.execute("SELECT COUNT(*) FROM claims").fetchone()[0], 2
+            )
+        finally:
+            blocking.release.set()
+            thread.join(30)
+            connection_b.close()
+        self.assertFalse(thread.is_alive())
+
+        self.assertNotIn("a", result)
+        self.assertIn("a_error", result)
+        self.assertIsInstance(result["a_error"], ArleError)
+        self.assertEqual(result["a_error"].code, "run_lease_lost")
+
+        connection = sqlite3.connect(str(self.db))
+        try:
+            after_release = state_snapshot(connection)
+            self.assertEqual(after_release, before_release)
+            self.assertEqual(
+                connection.execute("SELECT COUNT(*) FROM research_runs").fetchone()[0], 1
+            )
+            self.assertEqual(
+                connection.execute("SELECT COUNT(*) FROM claims").fetchone()[0], 2
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT COUNT(*) FROM claims WHERE assessment = 'unverified'"
+                ).fetchone()[0],
+                0,
+            )
+            self.assertEqual(
+                connection.execute("SELECT COUNT(*) FROM research_job_stages").fetchone()[0],
+                4,
+            )
+            final = get_research_job(connection, run_id)
+            self.assertEqual(final["state"], "completed")
+            self.assertEqual(final["stop_reason"], "completed")
+            self.assertIsNone(final["lease"])
+            self.assertEqual(final["package"], outcome_b.package)
+        finally:
+            connection.close()
+
+    def test_expired_lease_fences_verify_claim_persistence_of_a_stale_worker(self):
+        fixture, provider, verifier, detail, _seen = self.interrupt_after_first_extract()
+        run_id = detail["run_id"]
+        lease_now = [0.0]
+        paused = threading.Event()
+        release = threading.Event()
+        result = {}
+
+        def lease_clock():
+            return lease_now[0]
+
+        def pause_after_verify_checkpoint(event):
+            if event["stage"] == "verify" and event["ordinal"] == 2:
+                paused.set()
+                if not release.wait(20):
+                    raise TimeoutError("test did not release the paused stale worker")
+
+        def worker_a():
+            connection = open_database(str(self.db))
+            try:
+                result["a"] = resume_research_job(
+                    connection,
+                    run_id,
+                    extraction_provider=provider,
+                    verification_provider=verifier,
+                    lease_owner="worker-a",
+                    lease_seconds=10.0,
+                    lease_clock=lease_clock,
+                    failpoint=pause_after_verify_checkpoint,
+                )
+            except BaseException as exc:
+                result["a_error"] = exc
+            finally:
+                connection.close()
+
+        thread = threading.Thread(target=worker_a, name="stale-verify-worker")
+        thread.start()
+        connection_b = open_database(str(self.db))
+        try:
+            self.assertTrue(
+                paused.wait(15), "worker-a did not pause after its verify checkpoint"
+            )
+            self.assertEqual(get_research_job(connection_b, run_id)["state"], "running")
+            lease_now[0] = 11.0
+            outcome_b = resume_research_job(
+                connection_b,
+                run_id,
+                extraction_provider=FixtureExtractionProvider(fixture["specs"]),
+                verification_provider=FixtureVerifierProvider(),
+                lease_owner="worker-b",
+                lease_seconds=10.0,
+                lease_clock=lease_clock,
+            )
+            self.assertEqual(
+                outcome_b.package["execution"]["stop_reason"], "completed"
+            )
+            before_release = _job_state_snapshot(connection_b)
+            self.assertEqual(
+                connection_b.execute("SELECT COUNT(*) FROM claims").fetchone()[0], 2
+            )
+        finally:
+            release.set()
+            thread.join(30)
+            connection_b.close()
+        self.assertFalse(thread.is_alive())
+
+        self.assertNotIn("a", result)
+        self.assertIn("a_error", result)
+        self.assertIsInstance(result["a_error"], ArleError)
+        self.assertEqual(result["a_error"].code, "run_lease_lost")
+
+        connection = sqlite3.connect(str(self.db))
+        try:
+            self.assertEqual(_job_state_snapshot(connection), before_release)
+            self.assertEqual(
+                connection.execute(
+                    "SELECT COUNT(*) FROM claims WHERE assessment = 'unverified'"
+                ).fetchone()[0],
+                0,
+            )
+            self.assertEqual(
+                connection.execute("SELECT COUNT(*) FROM research_job_stages").fetchone()[0],
+                4,
+            )
+            final = get_research_job(connection, run_id)
+            self.assertEqual(final["state"], "completed")
+            self.assertEqual(final["package"], outcome_b.package)
         finally:
             connection.close()
 
