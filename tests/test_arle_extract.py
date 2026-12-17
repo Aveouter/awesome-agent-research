@@ -342,5 +342,272 @@ class ExtractCoreTests(ExtractTestBase):
         self.assertIn("extract", proc.stdout)
 
 
+class ExtractValidationTests(ExtractTestBase):
+    def ingest_two(self):
+        ingested = self.ingest()
+        passage_ids = [item["passage_id"] for item in ingested["passages"]]
+        self.assertEqual(len(passage_ids), 2)
+        return passage_ids[0], passage_ids[1]
+
+    def test_invalid_provider_json_is_a_stable_error(self):
+        self.ingest()
+        provider = FakeJsonProvider(["this is not JSON"])
+        code, payload, _raw = self.run_extract(provider)
+        self.assertEqual(code, 1)
+        self.assertIsNone(payload["data"])
+        self.assertEqual(
+            [item["code"] for item in payload["errors"]], ["invalid_provider_json"]
+        )
+        self.assertEqual(len(provider.calls), 1)
+
+    def test_unknown_claim_or_field_evidence_ids_are_rejected(self):
+        p1, p2 = self.ingest_two()
+        bad_claim = self.extract_claim_payload(p1)
+        bad_claim["claims"][0]["evidence_ids"] = [p1, "no-such-passage"]
+        bad_field = self.extract_claim_payload(p1)
+        bad_field["claims"][0]["fields"][0]["evidence_ids"] = ["no-such-field-passage"]
+        for label, response in (("claim", bad_claim), ("field", bad_field)):
+            with self.subTest(where=label):
+                provider = FakeJsonProvider([response])
+                code, payload, _raw = self.run_extract(provider)
+                self.assertEqual(code, 1)
+                self.assertIsNone(payload["data"])
+                self.assertEqual(
+                    [item["code"] for item in payload["errors"]],
+                    ["unknown_evidence_id"],
+                )
+
+    def test_claim_and_reported_field_require_evidence(self):
+        p1, _p2 = self.ingest_two()
+        no_claim_evidence = self.extract_claim_payload(p1)
+        no_claim_evidence["claims"][0]["evidence_ids"] = []
+        no_field_evidence = self.extract_claim_payload(p1)
+        no_field_evidence["claims"][0]["fields"][0]["evidence_ids"] = []
+        for label, response in (
+            ("claim", no_claim_evidence),
+            ("field", no_field_evidence),
+        ):
+            with self.subTest(where=label):
+                provider = FakeJsonProvider([response])
+                code, payload, _raw = self.run_extract(provider)
+                self.assertEqual(code, 1)
+                self.assertIsNone(payload["data"])
+                self.assertEqual(
+                    [item["code"] for item in payload["errors"]],
+                    ["missing_evidence"],
+                )
+
+    def test_schema_rejects_extra_keys_wrong_types_and_missing_required_keys(self):
+        p1, _p2 = self.ingest_two()
+        base = self.extract_claim_payload(p1)
+
+        cases = {}
+
+        extra_top = json.loads(json.dumps(base))
+        extra_top["extra"] = True
+        cases["extra top-level key"] = extra_top
+
+        extra_claim = json.loads(json.dumps(base))
+        extra_claim["claims"][0]["extra"] = True
+        cases["extra claim key"] = extra_claim
+
+        missing_scope_key = json.loads(json.dumps(base))
+        del missing_scope_key["claims"][0]["scope"]["budget"]
+        cases["missing scope key"] = missing_scope_key
+
+        extra_scope_key = json.loads(json.dumps(base))
+        extra_scope_key["claims"][0]["scope"]["notes"] = "x"
+        cases["extra scope key"] = extra_scope_key
+
+        bad_scope_type = json.loads(json.dumps(base))
+        bad_scope_type["claims"][0]["scope"]["model"] = 42
+        cases["non-string scope value"] = bad_scope_type
+
+        unknown_kind = json.loads(json.dumps(base))
+        unknown_kind["claims"][0]["kind"] = "guess"
+        cases["unknown kind"] = unknown_kind
+
+        blank_proposition = json.loads(json.dumps(base))
+        blank_proposition["claims"][0]["proposition"] = "   "
+        cases["blank proposition"] = blank_proposition
+
+        missing_claim_id = json.loads(json.dumps(base))
+        del missing_claim_id["claims"][0]["claim_id"]
+        cases["missing claim id"] = missing_claim_id
+
+        duplicate_claim_ids = json.loads(json.dumps(base))
+        duplicate_claim_ids["claims"].append(json.loads(json.dumps(base["claims"][0])))
+        cases["duplicate claim ids"] = duplicate_claim_ids
+
+        extra_field_key = json.loads(json.dumps(base))
+        extra_field_key["claims"][0]["fields"][0]["extra"] = True
+        cases["extra field key"] = extra_field_key
+
+        bad_field_status = json.loads(json.dumps(base))
+        bad_field_status["claims"][0]["fields"][0]["status"] = "verified"
+        cases["unknown field status"] = bad_field_status
+
+        list_field_value = json.loads(json.dumps(base))
+        list_field_value["claims"][0]["fields"][0]["value"] = [75]
+        cases["non-scalar field value"] = list_field_value
+
+        blank_field_name = json.loads(json.dumps(base))
+        blank_field_name["claims"][0]["fields"][0]["name"] = " "
+        cases["blank field name"] = blank_field_name
+
+        missing_field_evidence_key = json.loads(json.dumps(base))
+        del missing_field_evidence_key["claims"][0]["fields"][0]["evidence_ids"]
+        cases["missing field evidence key"] = missing_field_evidence_key
+
+        duplicate_evidence_ids = json.loads(json.dumps(base))
+        duplicate_evidence_ids["claims"][0]["evidence_ids"] = [p1, p1]
+        cases["duplicate evidence ids"] = duplicate_evidence_ids
+
+        for label, response in cases.items():
+            with self.subTest(case=label):
+                provider = FakeJsonProvider([response])
+                code, payload, _raw = self.run_extract(provider)
+                self.assertEqual(code, 1)
+                self.assertIsNone(payload["data"])
+                self.assertEqual(
+                    [item["code"] for item in payload["errors"]],
+                    ["invalid_extraction"],
+                )
+
+    def test_empty_fields_are_allowed_and_empty_claims_succeed(self):
+        p1, _p2 = self.ingest_two()
+        no_fields = self.extract_claim_payload(p1)
+        no_fields["claims"][0]["fields"] = []
+        provider = FakeJsonProvider([no_fields])
+        code, payload, _raw = self.run_extract(provider)
+        self.assertEqual(code, 0)
+        self.assertEqual(payload["data"]["claims"][0]["fields"], [])
+
+        provider = FakeJsonProvider([{"claims": []}])
+        code, payload, _raw = self.run_extract(provider)
+        self.assertEqual(code, 0)
+        self.assertEqual(payload["data"]["claims"], [])
+        self.assertEqual(len(payload["data"]["evidence"]), 2)
+
+    def test_field_status_rules_are_enforced(self):
+        p1, _p2 = self.ingest_two()
+        accepted = self.extract_claim_payload(p1)
+        accepted["claims"][0]["fields"] = [
+            {
+                "name": "accuracy",
+                "value": 75,
+                "evidence_ids": [p1],
+                "status": "reported",
+            },
+            {
+                "name": "variance",
+                "value": None,
+                "evidence_ids": [],
+                "status": "not_reported",
+            },
+            {
+                "name": "error_bars",
+                "value": None,
+                "evidence_ids": [p1],
+                "status": "ambiguous",
+            },
+        ]
+        provider = FakeJsonProvider([accepted])
+        code, payload, _raw = self.run_extract(provider)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(payload["data"]["claims"][0]["fields"]), 3)
+
+        invalid_fields = {
+            "not_reported_with_value": {
+                "name": "variance",
+                "value": 0,
+                "evidence_ids": [],
+                "status": "not_reported",
+            },
+            "not_reported_with_evidence": {
+                "name": "variance",
+                "value": None,
+                "evidence_ids": [p1],
+                "status": "not_reported",
+            },
+            "reported_with_null": {
+                "name": "accuracy",
+                "value": None,
+                "evidence_ids": [p1],
+                "status": "reported",
+            },
+            "reported_without_evidence": {
+                "name": "accuracy",
+                "value": 75,
+                "evidence_ids": [],
+                "status": "reported",
+            },
+            "ambiguous_without_evidence": {
+                "name": "error_bars",
+                "value": None,
+                "evidence_ids": [],
+                "status": "ambiguous",
+            },
+        }
+        for label, bad_field in invalid_fields.items():
+            with self.subTest(case=label):
+                response = self.extract_claim_payload(p1)
+                response["claims"][0]["fields"] = [bad_field]
+                provider = FakeJsonProvider([response])
+                code, payload, _raw = self.run_extract(provider)
+                self.assertEqual(code, 1)
+                self.assertIsNone(payload["data"])
+                self.assertIn(
+                    payload["errors"][0]["code"],
+                    {"invalid_extraction", "missing_evidence"},
+                )
+
+    def test_field_evidence_must_be_subset_of_claim_evidence(self):
+        p1, p2 = self.ingest_two()
+        response = self.extract_claim_payload(p1)
+        response["claims"][0]["evidence_ids"] = [p1]
+        response["claims"][0]["fields"][0]["evidence_ids"] = [p2]
+        provider = FakeJsonProvider([response])
+        code, payload, _raw = self.run_extract(provider)
+        self.assertEqual(code, 1)
+        self.assertIsNone(payload["data"])
+        self.assertEqual(
+            [item["code"] for item in payload["errors"]],
+            ["invalid_extraction"],
+        )
+
+    def test_numeric_unit_is_not_guessed_or_inferred(self):
+        p1, _p2 = self.ingest_two()
+        no_unit = self.extract_claim_payload(p1, unit=None)
+        provider = FakeJsonProvider([no_unit])
+        code, payload, _raw = self.run_extract(provider)
+        self.assertEqual(code, 0)
+        claim = payload["data"]["claims"][0]
+        self.assertIsNone(claim["scope"]["unit"])
+        self.assertEqual(claim["fields"][0]["value"], 75)
+
+        guessed = self.extract_claim_payload(p1, unit="percentage points")
+        provider = FakeJsonProvider([guessed])
+        code, payload, _raw = self.run_extract(provider)
+        self.assertEqual(code, 1)
+        self.assertIsNone(payload["data"])
+        self.assertEqual(
+            [item["code"] for item in payload["errors"]],
+            ["ungrounded_unit"],
+        )
+
+    def test_provider_cannot_promote_assessment_above_unverified(self):
+        p1, _p2 = self.ingest_two()
+        promoted = self.extract_claim_payload(p1)
+        promoted["claims"][0]["assessment"] = "supported"
+        provider = FakeJsonProvider([promoted])
+        code, payload, _raw = self.run_extract(provider)
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            payload["data"]["claims"][0]["assessment"], "unverified"
+        )
+        self.assertEqual(payload["data"]["claims"][0]["evidence_ids"], [p1])
+
+
 if __name__ == "__main__":
     unittest.main()
