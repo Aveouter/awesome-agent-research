@@ -321,3 +321,163 @@ class HttpApiContractTests(HttpApiTestBase):
         self.assertEqual(
             payload, self.run_cli_ok("search-papers", "--query", "synthetic")
         )
+
+PACKAGE_KEYS = [
+    "schema_version",
+    "run_id",
+    "question",
+    "corpus_snapshot",
+    "papers",
+    "claims",
+    "evidence",
+    "comparisons",
+    "citations",
+    "open_questions",
+    "search_protocol",
+    "execution",
+]
+RESEARCH_QUESTION = "What accuracy does SyntheticLM report on the MiniBench test split?"
+
+
+class HttpApiEndpointsTests(HttpApiTestBase):
+    def test_search_passages_success_matches_cli_envelope(self):
+        body = {
+            "query": "SyntheticLM",
+            "k": 2,
+            "work_id": self.work_id,
+            "section": "Results",
+        }
+        status, payload, headers, raw = self.request("POST", "/search-passages", body)
+        self.assert_success(status, payload, raw)
+        expected = self.run_cli_ok(
+            "search-passages",
+            "--query",
+            "SyntheticLM",
+            "--k",
+            "2",
+            "--work-id",
+            self.work_id,
+            "--section",
+            "Results",
+        )
+        self.assertEqual(payload, expected)
+        self.assertEqual(payload["data"]["query"], "SyntheticLM")
+        self.assertEqual(payload["data"]["k"], 2)
+        self.assertEqual(payload["data"]["work_id"], self.work_id)
+        self.assertEqual(payload["data"]["section"], "Results")
+        self.assertGreaterEqual(payload["data"]["total"], 1)
+        for hit in payload["data"]["results"]:
+            self.assertEqual(
+                set(hit),
+                {
+                    "work_id",
+                    "version_id",
+                    "passage_id",
+                    "section",
+                    "ordinal",
+                    "locator",
+                    "score",
+                },
+            )
+
+        status, payload, _headers, raw = self.request(
+            "POST", "/search-passages", {"query": "accuracy"}
+        )
+        self.assert_success(status, payload, raw)
+        self.assertEqual(
+            payload, self.run_cli_ok("search-passages", "--query", "accuracy")
+        )
+
+    def test_verify_claim_body_is_the_t15_request_and_data_matches_cli(self):
+        request = self.verification_request()
+        body = {"request": request, "max_tokens": 8000, "timeout": 5}
+        status, payload, headers, raw = self.request("POST", "/verify-claim", body)
+        self.assert_success(status, payload, raw)
+        data = payload["data"]
+        self.assertEqual(set(data), {"claim", "evidence", "checks"})
+        claim = data["claim"]
+        self.assertEqual(claim["work_id"], self.work_id)
+        self.assertEqual(claim["proposition"], PROPOSITION)
+        self.assertEqual(claim["provider"], "fake")
+        self.assertEqual(claim["assessment"], "insufficient")
+        self.assertNotEqual(claim["claim_id"], "c1")
+        self.assertEqual(claim["evidence_ids"], [request["evidence"][0]["evidence_id"]])
+        self.assertEqual(len(data["evidence"]), 1)
+        self.assertEqual(data["evidence"][0]["relation"], "insufficient")
+        self.assertTrue(data["checks"])
+
+        reread = self.run_cli_ok("get-claim", "--claim-id", claim["claim_id"])
+        self.assertEqual(reread["data"], data)
+        # The HTTP data and the CLI verify-claim data share the same T15 shape.
+        request_path = self.tmp / "verify-request.json"
+        request_path.write_text(json.dumps(request), encoding="utf-8")
+        cli = self.run_cli_ok(
+            "verify-claim",
+            "--input",
+            str(request_path),
+            "--max-tokens",
+            "8000",
+            "--timeout",
+            "5",
+        )
+        self.assertEqual(set(cli["data"]), set(data))
+        self.assertEqual(cli["data"]["claim"]["claim_id"], claim["claim_id"])
+
+    def test_research_is_synchronous_and_get_run_matches_cli(self):
+        body = {
+            "question": RESEARCH_QUESTION,
+            "max_papers": 2,
+            "max_calls": 4,
+            "max_tokens": 8000,
+            "max_seconds": 30.0,
+            "k": 2,
+            "call_timeout": 5.0,
+        }
+        with mock.patch(
+            "arle.providers.openalex.default_transport",
+            side_effect=AssertionError("HTTP research must not call OpenAlex"),
+        ):
+            status, payload, headers, raw = self.request("POST", "/research", body)
+        self.assert_success(status, payload, raw)
+        package = payload["data"]
+        self.assertEqual(list(package), PACKAGE_KEYS)
+        self.assertEqual(package["schema_version"], "1.0")
+        self.assertEqual(package["question"], RESEARCH_QUESTION)
+        self.assertEqual(
+            package["execution"]["budgets"],
+            {
+                "max_papers": 2,
+                "max_calls": 4,
+                "max_tokens": 8000,
+                "max_seconds": 30.0,
+                "k": 2,
+                "call_timeout_seconds": 5.0,
+            },
+        )
+        self.assertLessEqual(package["execution"]["usage"]["calls"], 4)
+        self.assertFalse(package["search_protocol"]["external"]["enabled"])
+        self.assertFalse(package["search_protocol"]["external"]["performed"])
+        self.assertIn(
+            package["execution"]["stop_reason"],
+            {
+                "completed",
+                "insufficient_evidence",
+                "budget_exhausted",
+                "provider_error",
+            },
+        )
+        run_id = package["run_id"]
+        self.assertTrue(run_id)
+
+        status, run_payload, _headers, raw = self.request(
+            "GET", "/runs/" + run_id
+        )
+        self.assert_success(status, run_payload, raw)
+        run_data = run_payload["data"]
+        self.assertEqual(set(run_data), {"run", "package", "artifacts"})
+        self.assertEqual(run_data["run"]["run_id"], run_id)
+        self.assertEqual(run_data["package"], package)
+        self.assertEqual(run_data["artifacts"][0]["kind"], "evidence_package")
+        self.assertEqual(run_data["artifacts"][0]["content"], package)
+        expected = self.run_cli_ok("get-research-run", "--run-id", run_id)
+        self.assertEqual(run_payload, expected)
