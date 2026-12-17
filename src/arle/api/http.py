@@ -638,7 +638,7 @@ def _make_openapi() -> dict:
             "ResearchRequest",
             "ResearchPackage",
             False,
-            "Synchronous: the response is the complete package and its run is persisted for GET /runs/{run_id}.",
+            "Synchronous: the response is the complete package and its run is persisted for GET /runs/{id}.",
         ),
     }
     paths = {}
@@ -659,14 +659,14 @@ def _make_openapi() -> dict:
             % MAX_BODY_BYTES
         )
 
-    paths["/runs/{run_id}"] = {
+    paths["/runs/{id}"] = {
         "get": {
             "operationId": "get_run",
             "summary": "Read a persisted research run, its package and artifacts.",
             "description": "Same data as CLI get-research-run / get-run.",
             "parameters": [
                 {
-                    "name": "run_id",
+                    "name": "id",
                     "in": "path",
                     "required": True,
                     "schema": {"type": "string", "minLength": 1},

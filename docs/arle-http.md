@@ -37,7 +37,7 @@ python -m arle --db /path/outside/repo/arle.sqlite serve-http \
 | `POST /search-passages` | `{"query": "...", "k": 5, "work_id": null, "section": null}` | 与 CLI `search-passages` 的 `data` 相同 |
 | `POST /verify-claim` | `{"request": <T15 request>, "max_tokens": 16384, "timeout": 30}` | 与 CLI `verify-claim` 的 `data` 相同 |
 | `POST /research` | `{"question": "...", "max_papers": 5, ...}` | 与 CLI `research` 的 `data`（完整 evidence package）相同 |
-| `GET /runs/{run_id}` | 路径中的不透明 `run_id` | 与 CLI `get-research-run` / `get-run` 的 `data` 相同 |
+| `GET /runs/{id}` | 路径中的不透明 `run_id` | 与 CLI `get-research-run` / `get-run` 的 `data` 相同 |
 | `GET /openapi.json` | 无 | 原始 OpenAPI 3.1 文档本身（**不**包 T06 envelope） |
 
 除 `GET /openapi.json` 外，成功与失败都是 T06 envelope，四个顶层键始终存在且顺序一致：
@@ -150,9 +150,9 @@ provider/model 选项。成功 `data` 为 `{claim, evidence, checks}`（与 CLI 
 `provider_error`、`insufficient_evidence` 不是 HTTP/envelope 错误，仍是 200，同 T18。
 HTTP API **固定** `external=false`，且不提供 provider/model 参数：extractor 与 verifier 都使用
 确定性离线 fake provider，因此不会因请求开启 OpenAlex/真实模型；内部 HTTP 客户端不能通过
-body 选择 provider 或模型。package 的 run_id 随后可用于 `GET /runs/{run_id}`。
+body 选择 provider 或模型。package 的 run_id 随后可用于 `GET /runs/{id}`。
 
-### GET /runs/{run_id}
+### GET /runs/{id}
 
 `run_id` 是 `POST /research` package 中的不透明字符串，只在 SQLite 的 research 表按参数查询；
 从不映射为文件路径。返回与 CLI `get-research-run` / `get-run` 完全相同的
@@ -207,7 +207,7 @@ git diff --check
 `tests/test_arle_http.py` 只使用系统临时目录中的合成 fixture/DB 和真实 TCP loopback
 临时端口（`port=0`）；不联网、不调用模型。它覆盖：
 
-- 四个 POST 成功路径和 `GET /runs/{run_id}`；成功 envelope 键、`schema_version` 与 CLI
+- 四个 POST 成功路径和 `GET /runs/{id}`；成功 envelope 键、`schema_version` 与 CLI
   search-papers / search-passages / verify-claim / get-research-run 的直接逐对象相等，以及
   `/research` 与 T18 package 顶层顺序/预算字段一致；
 - `GET /openapi.json` 的固定值、六个 path、refs 可解析、默认 host/上限扩展和重复请求逐字节一致；

@@ -283,7 +283,7 @@ class HttpApiContractTests(HttpApiTestBase):
                 "/search-passages",
                 "/verify-claim",
                 "/research",
-                "/runs/{run_id}",
+                "/runs/{id}",
                 "/openapi.json",
             },
         )
@@ -292,7 +292,7 @@ class HttpApiContractTests(HttpApiTestBase):
         self.assertEqual(document["x-arle-default-host"], "127.0.0.1")
         for path in ("/search-papers", "/search-passages", "/verify-claim", "/research"):
             self.assertEqual(set(document["paths"][path]), {"post"})
-        self.assertEqual(set(document["paths"]["/runs/{run_id}"]), {"get"})
+        self.assertEqual(set(document["paths"]["/runs/{id}"]), {"get"})
         self.assertEqual(set(document["paths"]["/openapi.json"]), {"get"})
         self.assertNotIn("servers", document)
         for ref in _collect_refs(document):
