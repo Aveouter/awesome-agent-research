@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import shutil
@@ -12,6 +13,7 @@ import tempfile
 from collections import Counter
 from datetime import date
 from pathlib import Path
+from typing import NamedTuple
 from urllib.parse import unquote, urlsplit, urlunsplit
 
 
@@ -51,8 +53,11 @@ REQUIRED_FILES = {
     "inbox.md",
     "papers.md",
     "references/library.bib",
+    "references/paper-citekeys.json",
     "templates/paper-note.md",
 }
+BIBLIOGRAPHY_FILE = "references/library.bib"
+CITEKEY_MAPPING_FILE = "references/paper-citekeys.json"
 PAPER_ID_PATTERN = re.compile(r"^(?:MA|CL|MC|X|LS|RA)-\d{3}$")
 # Derived from PAPER_ID_PATTERN so README checks cover every ID family.
 PAPER_ID_IN_TEXT_PATTERN = re.compile(
@@ -88,6 +93,17 @@ ARXIV_PAPER_PATH_PATTERN = re.compile(
 DOI_METADATA_PATTERN = re.compile(r"^- DOI[：:]\s*(.+?)\s*$", re.MULTILINE)
 ARXIV_METADATA_PATTERN = re.compile(
     r"^- arXiv(?:\s+ID)?[：:]\s*(.+?)\s*$", re.MULTILINE | re.IGNORECASE
+)
+EVIDENCE_LOCATOR_PATTERN = re.compile(
+    r"^- Evidence locator[：:][ \t]*(.*?)\s*$", re.MULTILINE
+)
+EVIDENCE_LOCATOR_MARKER_PATTERN = re.compile(
+    r"§|\d|[表图]|节|页|章|附录|"
+    r"\b(?:sections?|secs?|pages?|p|pp|tables?|tabs?|figures?|figs?|appendix|appendices|chapters?)\b",
+    re.IGNORECASE,
+)
+VERSION_METADATA_PATTERN = re.compile(
+    r"^- Version[：:][ \t]*(\S.*?)\s*$", re.MULTILINE
 )
 METADATA_IDENTITY_PATTERNS = (
     ("DOI", DOI_METADATA_PATTERN, "doi:", "a DOI"),
@@ -138,6 +154,344 @@ def _resolve_paths(root: Path | None = None, tracker: Path | None = None) -> tup
         ROOT if root is None else Path(root),
         TRACKER if tracker is None else Path(tracker),
     )
+
+
+class BibTeXParseError(ValueError):
+    """Raised when a BibTeX entry cannot be scanned."""
+
+
+class BibTeXEntry(NamedTuple):
+    entry_type: str
+    key: str
+    fields: dict[str, str]
+    line: int = 0
+
+
+_BIBTEX_SPECIAL_ENTRY_TYPES = frozenset({"comment", "preamble", "string"})
+_BIBTEX_ENTRY_HEADER_PATTERN = re.compile(r"@\s*([A-Za-z]+)\s*")
+_BIBTEX_BARE_VALUE_PATTERN = re.compile(r"[^\s,#{}()\"=]+")
+
+
+def _bibtex_line_number(text: str, index: int) -> int:
+    return text.count("\n", 0, max(0, index)) + 1
+
+
+def _bibtex_error(message: str, text: str, index: int) -> BibTeXParseError:
+    return BibTeXParseError(f"{message} (line {_bibtex_line_number(text, index)})")
+
+
+def _skip_bibtex_blanks(text: str, index: int) -> int:
+    length = len(text)
+    while index < length:
+        character = text[index]
+        if character.isspace():
+            index += 1
+        elif character == "%":
+            newline = text.find("\n", index)
+            index = length if newline < 0 else newline + 1
+        else:
+            break
+    return index
+
+
+def _read_bibtex_braced_value(text: str, index: int) -> tuple[str, int]:
+    start = index + 1
+    depth = 1
+    cursor = start
+    length = len(text)
+    while cursor < length:
+        character = text[cursor]
+        if character == "\\":
+            cursor += 2
+            continue
+        if character == "{":
+            depth += 1
+        elif character == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start:cursor], cursor + 1
+        cursor += 1
+    raise _bibtex_error("unterminated braced value", text, index)
+
+
+def _read_bibtex_quoted_value(text: str, index: int) -> tuple[str, int]:
+    start = index + 1
+    depth = 0
+    cursor = start
+    length = len(text)
+    while cursor < length:
+        character = text[cursor]
+        if character == "\\":
+            cursor += 2
+            continue
+        if character == "{":
+            depth += 1
+        elif character == "}":
+            if depth:
+                depth -= 1
+        elif character == '"' and depth == 0:
+            return text[start:cursor], cursor + 1
+        cursor += 1
+    raise _bibtex_error("unterminated quoted value", text, index)
+
+
+def _parse_bibtex_value(text: str, index: int) -> tuple[str, int]:
+    parts: list[str] = []
+    length = len(text)
+    while True:
+        index = _skip_bibtex_blanks(text, index)
+        if index >= length:
+            raise _bibtex_error("missing field value", text, index)
+        if text[index] == "{":
+            value, index = _read_bibtex_braced_value(text, index)
+        elif text[index] == '"':
+            value, index = _read_bibtex_quoted_value(text, index)
+        else:
+            match = _BIBTEX_BARE_VALUE_PATTERN.match(text, index)
+            if match is None:
+                raise _bibtex_error("missing field value", text, index)
+            value = match.group(0)
+            index = match.end()
+        parts.append(value)
+        after = _skip_bibtex_blanks(text, index)
+        if after < length and text[after] == "#":
+            index = after + 1
+            continue
+        return "".join(parts), index
+
+
+def _skip_bibtex_balanced(text: str, index: int, opener: str, closer: str) -> int:
+    depth = 1
+    cursor = index + 1
+    length = len(text)
+    while cursor < length:
+        character = text[cursor]
+        if character == "\\":
+            cursor += 2
+            continue
+        if character == opener:
+            depth += 1
+        elif character == closer:
+            depth -= 1
+            if depth == 0:
+                return cursor + 1
+        cursor += 1
+    raise _bibtex_error("unterminated entry", text, index)
+
+
+def _parse_bibtex_entry(
+    text: str, entry_type: str, opener_index: int, opener: str, closer: str
+) -> tuple[BibTeXEntry, int]:
+    length = len(text)
+    index = _skip_bibtex_blanks(text, opener_index + 1)
+    key_start = index
+    while index < length and text[index] not in ",}" and text[index] != closer:
+        index += 1
+    key = text[key_start:index].strip()
+    if not key or any(character.isspace() for character in key):
+        raise _bibtex_error("missing or invalid citekey", text, key_start)
+    index = _skip_bibtex_blanks(text, index)
+    if index >= length:
+        raise _bibtex_error(f"unterminated entry for citekey {key!r}", text, opener_index)
+    if text[index] == closer:
+        return BibTeXEntry(entry_type, key, {}), index + 1
+    if text[index] != ",":
+        raise _bibtex_error(f"expected ',' after citekey {key!r}", text, index)
+    index += 1
+    fields: dict[str, str] = {}
+    while True:
+        index = _skip_bibtex_blanks(text, index)
+        if index >= length:
+            raise _bibtex_error(f"unterminated entry for citekey {key!r}", text, opener_index)
+        character = text[index]
+        if character == closer:
+            return BibTeXEntry(entry_type, key, fields), index + 1
+        if character == ",":
+            index += 1
+            continue
+        field_start = index
+        while (
+            index < length
+            and text[index] not in '=,{}()"'
+            and not text[index].isspace()
+        ):
+            index += 1
+        field_name = text[field_start:index].lower()
+        if not field_name:
+            raise _bibtex_error(
+                f"expected a field name for citekey {key!r}", text, index
+            )
+        index = _skip_bibtex_blanks(text, index)
+        if index >= length or text[index] != "=":
+            raise _bibtex_error(
+                f"expected '=' after field {field_name!r} for citekey {key!r}",
+                text,
+                index,
+            )
+        index = _skip_bibtex_blanks(text, index + 1)
+        value, index = _parse_bibtex_value(text, index)
+        fields[field_name] = value
+        index = _skip_bibtex_blanks(text, index)
+        if index >= length:
+            raise _bibtex_error(
+                f"unterminated entry for citekey {key!r}", text, opener_index
+            )
+        if text[index] == closer:
+            return BibTeXEntry(entry_type, key, fields), index + 1
+        if text[index] != ",":
+            raise _bibtex_error(
+                f"expected ',' or {closer!r} after field {field_name!r} "
+                f"for citekey {key!r}",
+                text,
+                index,
+            )
+        index += 1
+
+
+def parse_bibtex(text: str) -> list[BibTeXEntry]:
+    """Parse BibTeX entries, handling nested braces, quoted values and comments."""
+    entries: list[BibTeXEntry] = []
+    index = 0
+    length = len(text)
+    while index < length:
+        character = text[index]
+        if character == "%":
+            newline = text.find("\n", index)
+            index = length if newline < 0 else newline + 1
+            continue
+        if character != "@":
+            index += 1
+            continue
+        header = _BIBTEX_ENTRY_HEADER_PATTERN.match(text, index)
+        if header is None:
+            index += 1
+            continue
+        opener_index = _skip_bibtex_blanks(text, header.end())
+        if opener_index >= length or text[opener_index] not in "{(":
+            index += 1
+            continue
+        entry_type = header.group(1).lower()
+        opener = text[opener_index]
+        closer = "}" if opener == "{" else ")"
+        if entry_type in _BIBTEX_SPECIAL_ENTRY_TYPES:
+            index = _skip_bibtex_balanced(text, opener_index, opener, closer)
+            continue
+        entry, index = _parse_bibtex_entry(
+            text, entry_type, opener_index, opener, closer
+        )
+        entries.append(entry._replace(line=_bibtex_line_number(text, opener_index)))
+    return entries
+
+
+def _format_bibtex_lines(lines: list[int]) -> str:
+    if len(lines) == 2:
+        return f"{lines[0]} and {lines[1]}"
+    return ", ".join(str(line) for line in lines)
+
+
+def _load_citekey_mapping(path: Path, errors: list[str]) -> dict[str, str] | None:
+    try:
+        content = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as error:
+        errors.append(f"{CITEKEY_MAPPING_FILE}: cannot read mapping: {error}")
+        return None
+    duplicate_keys: list[str] = []
+
+    def collect_pairs(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                duplicate_keys.append(key)
+            result[key] = value
+        return result
+
+    try:
+        mapping = json.loads(content, object_pairs_hook=collect_pairs)
+    except json.JSONDecodeError as error:
+        errors.append(f"{CITEKEY_MAPPING_FILE}: invalid JSON: {error}")
+        return None
+
+    for key in sorted(set(duplicate_keys)):
+        errors.append(f"{CITEKEY_MAPPING_FILE}: duplicate paper ID mapping for {key}")
+    if not isinstance(mapping, dict):
+        errors.append(
+            f"{CITEKEY_MAPPING_FILE}: expected a JSON object mapping paper IDs to citekeys"
+        )
+        return None
+
+    cleaned: dict[str, str] = {}
+    for paper_id, citekey in mapping.items():
+        if not isinstance(citekey, str) or not citekey.strip():
+            errors.append(
+                f"{CITEKEY_MAPPING_FILE}: invalid citekey for paper ID {paper_id}: "
+                "expected a non-empty string"
+            )
+            continue
+        cleaned[paper_id] = citekey.strip()
+    return cleaned
+
+
+def _citekey_validation_errors(root: Path, paper_ids: set[str]) -> list[str]:
+    bibliography_path = root / BIBLIOGRAPHY_FILE
+    mapping_path = root / CITEKEY_MAPPING_FILE
+    if not bibliography_path.is_file() or not mapping_path.is_file():
+        return []
+
+    errors: list[str] = []
+    try:
+        bibliography = bibliography_path.read_text(encoding="utf-8")
+        entries = parse_bibtex(bibliography)
+    except (OSError, UnicodeDecodeError) as error:
+        return [f"{BIBLIOGRAPHY_FILE}: cannot read bibliography: {error}"]
+    except BibTeXParseError as error:
+        return [f"{BIBLIOGRAPHY_FILE}: malformed BibTeX: {error}"]
+    if not entries:
+        return [f"{BIBLIOGRAPHY_FILE}: no BibTeX entries found"]
+
+    counts = Counter(entry.key for entry in entries)
+    for key in sorted(key for key, count in counts.items() if count > 1):
+        lines = sorted(entry.line for entry in entries if entry.key == key)
+        errors.append(
+            f"{BIBLIOGRAPHY_FILE}: duplicate citekey {key!r} "
+            f"(lines {_format_bibtex_lines(lines)})"
+        )
+
+    bibliography_keys = set(counts)
+    mapping = _load_citekey_mapping(mapping_path, errors)
+    if mapping is None:
+        return errors
+
+    for paper_id in sorted(paper_ids - set(mapping)):
+        errors.append(
+            f"{CITEKEY_MAPPING_FILE}: missing mapping for paper ID {paper_id}"
+        )
+    for paper_id in sorted(set(mapping) - paper_ids):
+        errors.append(
+            f"{CITEKEY_MAPPING_FILE}: orphan paper ID {paper_id} has no entry in papers.md"
+        )
+
+    citekey_owners: dict[str, list[str]] = {}
+    for paper_id, citekey in mapping.items():
+        citekey_owners.setdefault(citekey, []).append(paper_id)
+    for citekey, owners in sorted(citekey_owners.items()):
+        if len(owners) > 1:
+            errors.append(
+                f"{CITEKEY_MAPPING_FILE}: duplicate citekey {citekey!r} mapped to "
+                f"multiple paper IDs: {', '.join(sorted(owners))}"
+            )
+    for paper_id, citekey in sorted(mapping.items()):
+        if citekey not in bibliography_keys:
+            errors.append(
+                f"{CITEKEY_MAPPING_FILE}: citekey {citekey!r} for {paper_id} "
+                f"is missing from {BIBLIOGRAPHY_FILE}"
+            )
+    mapped_keys = set(mapping.values())
+    for citekey in sorted(bibliography_keys - mapped_keys):
+        errors.append(
+            f"{BIBLIOGRAPHY_FILE}: orphan citekey {citekey!r} has no paper ID mapping"
+        )
+    return errors
+
 
 
 def _doi_identity(identifier: str) -> str:
@@ -319,6 +673,20 @@ def validate(root: Path | None = None, tracker: Path | None = None) -> list[str]
                 f"does not match tracker {tracker_evidence!r}"
             )
 
+        if (
+            tracker_evidence == "full-paper"
+            or (note_evidence_match and note_evidence_match.group(1) == "full-paper")
+        ):
+            if not VERSION_METADATA_PATTERN.search(content):
+                errors.append(f"{relative_path}: full-paper requires Version metadata")
+            locators = EVIDENCE_LOCATOR_PATTERN.findall(content)
+            if not any(
+                EVIDENCE_LOCATOR_MARKER_PATTERN.search(locator) for locator in locators
+            ):
+                errors.append(
+                    f"{relative_path}: full-paper requires at least one structured "
+                    "Evidence locator (section/page/table/figure)"
+                )
         if note.resolve() != tracker_note.resolve():
             errors.append(f"{relative_path}: tracker points to a different note")
         previous_lines = PREVIOUS_STATUS_LINE_PATTERN.findall(content)
@@ -356,6 +724,8 @@ def validate(root: Path | None = None, tracker: Path | None = None) -> list[str]
                 )
             else:
                 sources[identity] = paper_id
+
+    errors.extend(_citekey_validation_errors(root, set(tracker_rows)))
 
     for paper_id in sorted(set(tracker_rows) - note_ids):
         errors.append(f"papers.md: {paper_id} has no canonical note under notes/")

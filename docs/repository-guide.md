@@ -4,7 +4,7 @@
 
 ## 目录
 
-核心：inbox.md（收藏）、papers.md（唯一状态总表）、notes/（唯一主笔记）、references/library.bib（引用）、templates/paper-note.md（阅读模板）。syntheses/ 用于跨论文总结；concepts/、entities/ 可选。artifacts/、research/、experiments/、reports/、logs/ 和研究模板是可选扩展与历史资料，保留但不是普通阅读校验依赖。
+核心：inbox.md（收藏）、papers.md（唯一状态总表）、notes/（唯一主笔记）、references/library.bib（引用）、references/paper-citekeys.json（paper ID → citekey 映射）、templates/paper-note.md（阅读模板）。syntheses/ 用于跨论文总结；concepts/、entities/ 可选。artifacts/、research/、experiments/、reports/、logs/ 和研究模板是可选扩展与历史资料，保留但不是普通阅读校验依赖。
 
 ## 完整例子（演示，不新增登记）
 
@@ -16,7 +16,7 @@
 
 ## 校验与 Git
 
-状态、Evidence、历史兼容和 Git 规则见 [WORKFLOW](../WORKFLOW.md)。AI 导读不会自动修改人工状态；README 仅列元数据和链接，笔记状态是总表镜像。
+状态、Evidence、历史兼容和 Git 规则见 [WORKFLOW](../WORKFLOW.md)。`validate` 同时检查 BibTeX citekey 与 paper ID 映射的一一对应，以及 full-paper 笔记的 Version 与结构化 Evidence locator。AI 导读不会自动修改人工状态；README 仅列元数据和链接，笔记状态是总表镜像。
 
 ```bash
 python3 .agents/skills/run-agent-paper-workflow/scripts/workflow.py validate
