@@ -51,6 +51,19 @@ def _failure_from_exception(exc: Exception) -> CommandResult:
     )
 
 
+def _write_stdout(payload: bytes) -> None:
+    """Write one UTF-8 JSON object regardless of the locale stdout codec."""
+    stream = sys.stdout
+    buffer = getattr(stream, "buffer", None)
+    if buffer is not None:
+        stream.flush()
+        buffer.write(payload)
+        buffer.flush()
+    else:
+        stream.write(payload.decode("utf-8"))
+        stream.flush()
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     try:
         parser = build_parser()
@@ -65,5 +78,22 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise TypeError("command handler must return arle.envelope.CommandResult")
     except Exception as exc:  # noqa: BLE001 - every failure must become an envelope
         result = _failure_from_exception(exc)
-    sys.stdout.write(render(result) + "\n")
+
+    try:
+        payload = (render(result) + "\n").encode("utf-8")
+    except Exception as exc:  # e.g. a handler returned non-JSON-serializable data
+        result = _failure_from_exception(exc)
+        payload = (render(result, ensure_ascii=True) + "\n").encode("ascii")
+
+    try:
+        _write_stdout(payload)
+    except Exception as exc:
+        # A text-only stdout stream can still use a narrow legacy codec.  An
+        # ASCII-only envelope is valid JSON under any ASCII-compatible codec.
+        fallback = _failure_from_exception(exc)
+        try:
+            _write_stdout((render(fallback, ensure_ascii=True) + "\n").encode("ascii"))
+        except Exception:
+            return 1
+        return 1
     return 0 if not result.errors else 1

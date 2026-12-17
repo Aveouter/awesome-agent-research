@@ -34,5 +34,5 @@ def as_envelope(result: CommandResult) -> dict[str, object]:
     }
 
 
-def render(result: CommandResult) -> str:
-    return json.dumps(as_envelope(result), ensure_ascii=False, separators=(",", ":"))
+def render(result: CommandResult, *, ensure_ascii: bool = False) -> str:
+    return json.dumps(as_envelope(result), ensure_ascii=ensure_ascii, separators=(",", ":"))

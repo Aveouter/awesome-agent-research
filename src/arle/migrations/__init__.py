@@ -109,6 +109,39 @@ def _split_statements(sql: str, name: str) -> list[str]:
     return statements
 
 
+def _read_ledger(connection: sqlite3.Connection) -> dict[str, str]:
+    return {
+        row[0]: row[1]
+        for row in connection.execute(
+            "SELECT version, checksum FROM schema_migrations ORDER BY version"
+        )
+    }
+
+
+def _check_ledger(applied: dict[str, str], migrations: list[Migration]) -> None:
+    """Reject unknown versions, checksum drift, and gaps in the applied prefix."""
+    known = {migration.version for migration in migrations}
+    unknown = sorted(set(applied) - known)
+    if unknown:
+        raise MigrationError(
+            "Database has applied migrations not present on disk: " + ", ".join(unknown)
+        )
+    missing: str | None = None
+    for migration in migrations:
+        if migration.version in applied:
+            if missing is not None:
+                raise MigrationError(
+                    f"Migration ledger has a gap: {migration.version} is applied "
+                    f"but {missing} is missing"
+                )
+            if applied[migration.version] != migration.checksum:
+                raise MigrationError(
+                    f"Migration {migration.name} checksum changed after it was applied"
+                )
+        elif missing is None:
+            missing = migration.version
+
+
 def apply_migrations(
     connection: sqlite3.Connection,
     directory: str | Path | None = None,
@@ -132,28 +165,23 @@ def apply_migrations(
         connection.commit()
     except sqlite3.Error as exc:
         raise MigrationError(f"Cannot create the migration ledger: {exc}") from exc
-    applied = {
-        row[0]: row[1]
-        for row in connection.execute(
-            "SELECT version, checksum FROM schema_migrations ORDER BY version"
-        )
-    }
-    unknown = sorted(set(applied) - {migration.version for migration in migrations})
-    if unknown:
-        raise MigrationError(
-            "Database has applied migrations not present on disk: " + ", ".join(unknown)
-        )
+    applied = _read_ledger(connection)
+    _check_ledger(applied, migrations)
     newly_applied: list[str] = []
     for migration in migrations:
         if migration.version in applied:
-            if applied[migration.version] != migration.checksum:
-                raise MigrationError(
-                    f"Migration {migration.name} checksum changed after it was applied"
-                )
             continue
         statements = _split_statements(migration.sql, migration.name)
         try:
             connection.execute("BEGIN IMMEDIATE")
+            # Another opener may have applied migrations while we waited for
+            # the write lock.  Re-read and re-validate the ledger under it.
+            current = _read_ledger(connection)
+            _check_ledger(current, migrations)
+            if migration.version in current:
+                connection.commit()
+                applied = current
+                continue
             for statement in statements:
                 connection.execute(statement)
             connection.execute(
@@ -171,5 +199,7 @@ def apply_migrations(
                     f"Migration {migration.name} failed: {exc}"
                 ) from exc
             raise
+        applied = dict(current)
+        applied[migration.version] = migration.checksum
         newly_applied.append(migration.version)
     return newly_applied

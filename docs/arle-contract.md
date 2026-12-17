@@ -40,6 +40,7 @@ python -m unittest discover -s tests -p "test_arle_catalog.py" -v
 - 成功：`errors` 为空，退出码 0。失败：`errors` 非空且退出码 1；T06 的失败响应 `data` 为 `null`。
 - `usage_error`：argparse 级的坏参数、缺参数、未知子命令或无子命令；`internal_error`：未预期异常。二者同样以 envelope 输出，退出码非零。
 - 成功和错误都只写 stdout 的 JSON；不要依赖 stderr 文本。
+- stdout envelope 按 UTF-8 字节写出，不依赖 `sys.stdout` 的 locale 文本编码（如 Windows 重定向时的 cp1252，或 `PYTHONIOENCODING=cp1252`）。标题或错误消息含非 ASCII 字符时输出仍是合法的 UTF-8 JSON，且 stdout 只有一个 JSON 对象。
 - 其他 T06 错误码：`database_not_configured`、`database_in_git_repo`、`database_error`、`migration_error`、`invalid_query`、`invalid_limit`、`fixture_unreadable`、`invalid_fixture`、`seed_conflict`、`command_registration_error`。
 
 `arle.envelope` 提供 `CommandResult`、`success(data, warnings=None)`、`failure(code, message)`、`as_envelope(result)` 和 `render(result)`。命令 handler 返回 `CommandResult`，绝不要自行 `print` JSON。
@@ -96,7 +97,7 @@ work_id = str(uuid.uuid5(WORK_ID_NAMESPACE, canonical_alias(aliases[0])))
 - `alias TEXT PRIMARY KEY`（保存 canonical 形式，`CHECK (trim(alias) <> '')`）
 - `work_id TEXT NOT NULL REFERENCES works(work_id) ON DELETE CASCADE`
 - `is_canonical INTEGER NOT NULL DEFAULT 0 CHECK (is_canonical IN (0,1))`
-- 索引 `work_aliases_work_id_idx (work_id)`；部分唯一索引 `work_aliases_one_canonical_idx (work_id) WHERE is_canonical = 1`，保证每个 Work 恰有一个 canonical alias。
+- 索引 `work_aliases_work_id_idx (work_id)`；部分唯一索引 `work_aliases_one_canonical_idx (work_id) WHERE is_canonical = 1`，保证每个 Work 至多一个 canonical alias（写入路径总为新 Work 设置一个）。
 
 `schema_migrations`（migration runner 创建的 ledger）：
 
@@ -119,7 +120,8 @@ SQL = """CREATE TABLE example (id INTEGER);"""
 - 前缀重复、命名非法、模块无法加载或缺少上述常量都抛 `MigrationError`（`code = migration_error`）。
 - ledger 的 `checksum` 是 `SQL` 字符串 UTF-8 字节的 SHA-256 hex；`name` 是模块的 `NAME`，`version` 是 `VERSION`。
 - 每个待应用 migration 在单个 `BEGIN IMMEDIATE` 事务中执行其全部语句并插入 ledger 行；任何 SQL 错误回滚该 migration 的全部语句与 ledger 行，之前的 migration 保持已应用。
-- 已应用 migration 的 SQL checksum 与 ledger 不一致时拒绝继续；ledger 中存在磁盘上没有的 version 时也拒绝（fail closed）。已应用的 migration 文件不可修改，只能追加新的前缀。
+- 等待 `BEGIN IMMEDIATE` 写锁后会重新读取并校验 ledger；另一个进程已在等待期间应用该 migration 时直接跳过，不会重放 DDL。
+- 已应用 migration 的 SQL checksum 与 ledger 不一致时拒绝继续；ledger 中存在磁盘上没有的 version、或已应用 version 不构成按数值排序的连续前缀（ledger gap）时也拒绝（fail closed）。已应用的 migration 文件不可修改，只能追加新的前缀。
 - SQL 不得包含自己的 `BEGIN`/`COMMIT`。语句以 SQLite 可识别的分号结束（`sqlite3.complete_statement` 判断）。
 - 当前唯一的 migration 是 `migrations/0001_initial.py`。新增表/索引时由后续票追加 `0002_...py` 等，不修改 0001。
 - 使用 `.py` 模块而不是 `.sql` 文件，不需要放宽仓库的文本文件 allowlist，也不需要修改 `scripts/check_git_boundary.py`。
@@ -267,13 +269,13 @@ python -m arle --db "$tmp/arle.sqlite" search-papers --query "example"
 python -m arle --db "$tmp/arle.sqlite" search-papers --query "MA-001"
 ```
 
-`tests/test_arle_catalog.py` 是 T06 的可执行验收：空库搜索、title/ID 命中、确定性排序与 limit、重复 seed、重开持久、alias 不改变 work_id、冲突与坏输入原子失败、Git 工作树 DB 拒绝、migration 顺序/事务/checksum、命令发现和包元数据。全部离线，SQLite 仅位于临时目录。
+`tests/test_arle_catalog.py` 是 T06 的可执行验收：空库搜索、title/ID 命中、确定性排序与 limit、重复 seed、重开持久、alias 不改变 work_id、冲突与坏输入原子失败、Git 工作树 DB 拒绝、migration 顺序/事务/checksum/gap、并发首次打开重读 ledger、cp1252 stdout 下的 UTF-8 envelope（成功与非 ASCII 错误路径）、命令发现和包元数据。全部离线，SQLite 仅位于临时目录。
 
 ## 9. 已知边界与未测项
 
 - 搜索是简单子串匹配，不是 BM25/FTS，也没有相关性分数、分页 offset 或跨 Work 去重。
 - 没有真实论文/引用库导入（T07），没有外部发现（T08+），没有全文、段落、claim 或模型；这些均不在 T06。
-- 未做并发写者压力测试；仅依赖 SQLite 的 `BEGIN IMMEDIATE` 事务与唯一约束。
+- 只做了确定性的并发首次打开重读 ledger 回归测试；未做大规模并发写者压力测试。仍然依赖 SQLite 的 `BEGIN IMMEDIATE` 事务与唯一约束。
 - 未实现数据库 schema 降级；旧程序打开新 ledger 会 fail closed。
 - 已实机验证 Windows + Python 3.12；代码只用 Python 3.11+ 标准库语法，但未实机运行 Windows 以外系统。CI 的 `workflow validate` 与 `unittest discover` 会在 Linux 上执行同一套测试。
 - 现有 GitHub workflow 没有单独的 `pip install -e .` 步骤；T06 本地验证过该安装。

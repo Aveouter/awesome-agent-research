@@ -112,6 +112,29 @@ class ArleCliTestCase(unittest.TestCase):
             encoding="utf-8",
         )
 
+    def run_arle_bytes(self, *args, db=_DEFAULT_DB, env=None):
+        env_vars = os.environ.copy()
+        existing_pythonpath = env_vars.get("PYTHONPATH")
+        env_vars["PYTHONPATH"] = str(SRC) + (
+            os.pathsep + existing_pythonpath if existing_pythonpath else ""
+        )
+        env_vars.pop("ARLE_DB", None)
+        if env:
+            env_vars.update(env)
+        command = [sys.executable, "-m", "arle"]
+        if db is not _DEFAULT_DB:
+            if db is not None:
+                command.extend(["--db", os.fspath(db)])
+        else:
+            command.extend(["--db", os.fspath(self.db)])
+        command.extend(str(arg) for arg in args)
+        return subprocess.run(
+            command,
+            cwd=str(self.tmp),
+            env=env_vars,
+            capture_output=True,
+        )
+
     def invoke_ok(self, *args, db=_DEFAULT_DB, env=None):
         proc = self.run_arle(*args, db=db, env=env)
         self.assertEqual(
@@ -545,6 +568,37 @@ class ArleCliTestCase(unittest.TestCase):
                 payload = self.invoke_error(*args)
                 self.assertEqual(payload["errors"][0]["code"], expected_code)
 
+    def test_non_ascii_search_envelope_is_utf8_with_cp1252_stdout(self):
+        self.seed({"works": [{"title": "中文 Agent 研究", "aliases": ["unicode:1"]}]})
+        proc = self.run_arle_bytes(
+            "search-papers", "--query", "agent",
+            env={"PYTHONIOENCODING": "cp1252", "PYTHONUTF8": "0"},
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr.decode("utf-8", "replace"))
+        text = proc.stdout.decode("utf-8")
+        payload = json.loads(text)
+        self.assertEqual(payload["schema_version"], "1.0")
+        self.assertEqual(payload["errors"], [])
+        self.assertEqual(payload["data"]["works"][0]["title"], "中文 Agent 研究")
+        self.assertEqual(text.count("\n"), 1)
+
+    def test_non_ascii_error_envelope_is_utf8_with_cp1252_stdout(self):
+        self.seed({"works": [{"title": "Base Work", "aliases": ["中文别名"]}]})
+        conflict = self.write_fixture(
+            {"works": [{"title": "Collision Work", "aliases": ["other:alias", "中文别名"]}]}
+        )
+        proc = self.run_arle_bytes(
+            "seed-fixture", "--fixture", conflict,
+            env={"PYTHONIOENCODING": "cp1252", "PYTHONUTF8": "0"},
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        text = proc.stdout.decode("utf-8")
+        payload = json.loads(text)
+        self.assertIsNone(payload["data"])
+        self.assertEqual(payload["errors"][0]["code"], "seed_conflict")
+        self.assertIn("中文别名", payload["errors"][0]["message"])
+        self.assertEqual(text.count("\n"), 1)
+
     def test_command_modules_are_discovered_without_editing_the_cli(self):
         import importlib
 
@@ -705,6 +759,94 @@ class MigrationTests(unittest.TestCase):
         with self.assertRaises(self.migrations.MigrationError):
             self.migrations.apply_migrations(connection, self.migrations_dir)
         self.assertTrue(first.exists())
+
+    def test_ledger_gap_is_rejected_before_reapplying(self):
+        self.write_migration("0001_first.py", "CREATE TABLE first (id INTEGER);\n")
+        self.write_migration("0002_second.py", "CREATE TABLE second (id INTEGER);\n")
+        connection = self.connect()
+        self.assertEqual(
+            self.migrations.apply_migrations(connection, self.migrations_dir),
+            ["0001", "0002"],
+        )
+        connection.execute("DELETE FROM schema_migrations WHERE version = '0001'")
+        connection.execute("DROP TABLE first")
+        connection.commit()
+        with self.assertRaises(self.migrations.MigrationError) as caught:
+            self.migrations.apply_migrations(connection, self.migrations_dir)
+        self.assertIn("gap", str(caught.exception).lower())
+        self.assertEqual(
+            [row[0] for row in connection.execute("SELECT version FROM schema_migrations")],
+            ["0002"],
+        )
+        tables = {
+            row[0]
+            for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        self.assertNotIn("first", tables)
+
+    def test_concurrent_first_open_rechecks_ledger_after_waiting_for_lock(self):
+        import threading
+
+        self.write_migration("0001_initial.py", "CREATE TABLE works (id INTEGER);\n")
+        connection = sqlite3.connect(self.tmp / "migrations.sqlite", check_same_thread=False)
+        self.addCleanup(connection.close)
+        ready = threading.Event()
+        release = threading.Event()
+
+        class PausedConnection:
+            def __init__(self):
+                self.paused = False
+
+            @property
+            def in_transaction(self):
+                return connection.in_transaction
+
+            def execute(self, sql, parameters=()):
+                if sql == "BEGIN IMMEDIATE" and not self.paused:
+                    self.paused = True
+                    ready.set()
+                    if not release.wait(10):
+                        raise RuntimeError("test did not release the paused connection")
+                return connection.execute(sql, parameters)
+
+            def commit(self):
+                return connection.commit()
+
+            def rollback(self):
+                return connection.rollback()
+
+        wrapped = PausedConnection()
+        outcome = {}
+
+        def run_paused():
+            try:
+                outcome["applied"] = self.migrations.apply_migrations(
+                    wrapped, self.migrations_dir
+                )
+            except BaseException as exc:  # noqa: BLE001 - re-raised on the test thread
+                outcome["error"] = exc
+
+        worker = threading.Thread(target=run_paused)
+        worker.start()
+        try:
+            self.assertTrue(ready.wait(10), "connection never reached BEGIN IMMEDIATE")
+            competitor = self.connect()
+            self.assertEqual(
+                self.migrations.apply_migrations(competitor, self.migrations_dir), ["0001"]
+            )
+            release.set()
+            worker.join(10)
+            self.assertFalse(worker.is_alive())
+            if "error" in outcome:
+                raise outcome["error"]
+            self.assertEqual(outcome["applied"], [])
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM works").fetchone()[0], 0)
+            self.assertEqual(
+                connection.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0], 1
+            )
+        finally:
+            release.set()
+            worker.join(10)
 
 
 class PackageMetadataTests(unittest.TestCase):
