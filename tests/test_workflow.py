@@ -149,6 +149,211 @@ class WorkflowTest(unittest.TestCase):
             f.write("| MA-002 | 多 Agent | 2025 | Other title | TO_READ | skimmed | [note](notes/second.md) | 阅读 |\n")
         self.assertTrue(any("duplicate paper source" in e for e in self.check()))
 
+    def test_normalize_source_unifies_arxiv_url_variants(self):
+        expected = workflow.normalize_source("https://arxiv.org/abs/2503.13657")
+        variants = (
+            "https://arxiv.org/abs/2503.13657v1",
+            "https://arxiv.org/pdf/2503.13657v2.pdf",
+            "https://arxiv.org/html/2503.13657v3",
+            "https://export.arxiv.org/abs/2503.13657v2/",
+            "https://www.ARXIV.org/pdf/2503.13657v3.pdf#section-3",
+            "https://arxiv.org/abs/2503.13657/#references",
+        )
+        for variant in variants:
+            with self.subTest(variant=variant):
+                self.assertEqual(workflow.normalize_source(variant), expected)
+
+    def test_normalize_source_unifies_doi_forms(self):
+        expected = workflow.normalize_source("10.1609/aaai.v40i40.40652")
+        variants = (
+            "https://doi.org/10.1609/aaai.v40i40.40652",
+            "http://dx.doi.org/10.1609/AAAI.V40I40.40652#sec-3",
+            "https://doi.org/10.1609/aaai.v40i40.40652/",
+            "doi:10.1609/aaai.v40i40.40652",
+        )
+        for variant in variants:
+            with self.subTest(variant=variant):
+                self.assertEqual(workflow.normalize_source(variant), expected)
+
+    def test_normalize_source_canonicalizes_plain_url_host_and_trailing_slash(self):
+        self.assertEqual(
+            workflow.normalize_source("https://Example.COM/paper/#intro"),
+            workflow.normalize_source("https://example.com/paper"),
+        )
+        self.assertEqual(
+            workflow.normalize_source("http://Example.COM/paper?x=1#top"),
+            workflow.normalize_source("https://example.com/paper?x=1"),
+        )
+
+    def test_validate_recognizes_duplicate_arxiv_html_version(self):
+        self.note.write_text(
+            self.note.read_text(encoding="utf-8").replace(
+                "https://example.com/paper", "https://arxiv.org/abs/2503.13657v1"
+            ),
+            encoding="utf-8",
+        )
+        second = (
+            self.note.read_text(encoding="utf-8")
+            .replace("MA-001", "MA-002")
+            .replace("https://arxiv.org/abs/2503.13657v1", "https://arxiv.org/html/2503.13657v3")
+        )
+        (self.root / "notes/second.md").write_text(second, encoding="utf-8")
+        with self.tracker.open("a", encoding="utf-8") as f:
+            f.write("| MA-002 | 多 Agent | 2025 | Other title | TO_READ | skimmed | [note](notes/second.md) | 阅读 |\n")
+        errors = self.check()
+        self.assertTrue(any("duplicate paper source" in e for e in errors))
+        self.assertTrue(any("arxiv:2503.13657" in e for e in errors))
+
+    def test_validate_duplicates_same_doi_across_different_homepages(self):
+        self.note.write_text(
+            self.note.read_text(encoding="utf-8").replace(
+                "- Status：", "- DOI：10.1609/AAAI.V40I40.40652\n- Status："
+            ),
+            encoding="utf-8",
+        )
+        second = (
+            self.note.read_text(encoding="utf-8")
+            .replace("MA-001", "MA-002")
+            .replace("https://example.com/paper", "https://other.example.org/paper")
+            .replace(
+                "- DOI：10.1609/AAAI.V40I40.40652",
+                "- DOI：https://dx.doi.org/10.1609/aaai.v40i40.40652",
+            )
+        )
+        (self.root / "notes/second.md").write_text(second, encoding="utf-8")
+        with self.tracker.open("a", encoding="utf-8") as f:
+            f.write("| MA-002 | 多 Agent | 2025 | Other title | TO_READ | skimmed | [note](notes/second.md) | 阅读 |\n")
+        errors = "\n".join(self.check())
+        self.assertIn("duplicate paper source doi:10.1609/aaai.v40i40.40652", errors)
+
+    def test_validate_duplicates_explicit_arxiv_metadata_across_homepages(self):
+        self.note.write_text(
+            self.note.read_text(encoding="utf-8").replace(
+                "- Status：", "- arXiv：2503.13657v2\n- Status："
+            ),
+            encoding="utf-8",
+        )
+        second = (
+            self.note.read_text(encoding="utf-8")
+            .replace("MA-001", "MA-002")
+            .replace("https://example.com/paper", "https://arxiv.org/html/2503.13657v3")
+        )
+        (self.root / "notes/second.md").write_text(second, encoding="utf-8")
+        with self.tracker.open("a", encoding="utf-8") as f:
+            f.write("| MA-002 | 多 Agent | 2025 | Other title | TO_READ | skimmed | [note](notes/second.md) | 阅读 |\n")
+        errors = "\n".join(self.check())
+        self.assertIn("duplicate paper source arxiv:2503.13657", errors)
+
+    def test_validate_accepts_arxiv_id_metadata_label_and_export_url(self):
+        self.note.write_text(
+            self.note.read_text(encoding="utf-8").replace(
+                "- Status：", "- arXiv ID：arXiv:2503.13657v2\n- Status："
+            ),
+            encoding="utf-8",
+        )
+        second = (
+            self.note.read_text(encoding="utf-8")
+            .replace("MA-001", "MA-002")
+            .replace(
+                "https://example.com/paper",
+                "https://export.arxiv.org/pdf/2503.13657.pdf",
+            )
+        )
+        (self.root / "notes/second.md").write_text(second, encoding="utf-8")
+        with self.tracker.open("a", encoding="utf-8") as f:
+            f.write("| MA-002 | 多 Agent | 2025 | Other title | TO_READ | skimmed | [note](notes/second.md) | 阅读 |\n")
+        errors = "\n".join(self.check())
+        self.assertIn("duplicate paper source arxiv:2503.13657", errors)
+
+    def test_validate_reports_malformed_source_urls_without_crashing(self):
+        original = self.note.read_text(encoding="utf-8")
+        for source in (
+            "https://[broken",
+            "https://",
+            "https://example.com:notaport/paper",
+            "ftp://example.com/paper",
+            "https://example .com/paper",
+            "https://example.com/paper extra",
+        ):
+            with self.subTest(source=source):
+                self.note.write_text(
+                    original.replace("https://example.com/paper", source),
+                    encoding="utf-8",
+                )
+                errors = "\n".join(self.check())
+                self.assertIn("invalid Paper URL", errors)
+
+    def test_validate_reports_invalid_explicit_metadata(self):
+        original = self.note.read_text(encoding="utf-8")
+        for line, message in (
+            ("- DOI：not-a-doi", "invalid DOI metadata"),
+            ("- arXiv：not-an-arxiv-id", "invalid arXiv metadata"),
+            ("- DOI：https://arxiv.org/abs/2503.13657", "expected a DOI"),
+            ("- arXiv：10.1234/not-an-arxiv-id", "expected an arXiv identifier"),
+        ):
+            with self.subTest(line=line):
+                self.note.write_text(
+                    original.replace("- Status：", line + "\n- Status："),
+                    encoding="utf-8",
+                )
+                errors = "\n".join(self.check())
+                self.assertIn(message, errors)
+
+    def test_validate_does_not_merge_different_arxiv_ids(self):
+        self.note.write_text(
+            self.note.read_text(encoding="utf-8").replace(
+                "https://example.com/paper", "https://arxiv.org/abs/2503.13657"
+            ),
+            encoding="utf-8",
+        )
+        second = (
+            self.note.read_text(encoding="utf-8")
+            .replace("MA-001", "MA-002")
+            .replace("2503.13657", "2503.13658")
+        )
+        (self.root / "notes/second.md").write_text(second, encoding="utf-8")
+        with self.tracker.open("a", encoding="utf-8") as f:
+            f.write("| MA-002 | 多 Agent | 2025 | Other title | TO_READ | skimmed | [note](notes/second.md) | 阅读 |\n")
+        self.assertEqual(self.check(), [])
+
+    def test_validate_does_not_merge_similar_titles_or_cross_site_paths(self):
+        self.note.write_text(
+            self.note.read_text(encoding="utf-8").replace(
+                "https://example.com/paper", "https://publisher-a.example.org/paper/2503.13657"
+            ),
+            encoding="utf-8",
+        )
+        second = (
+            self.note.read_text(encoding="utf-8")
+            .replace("MA-001", "MA-002")
+            .replace(
+                "https://publisher-a.example.org/paper/2503.13657",
+                "https://publisher-b.example.org/paper/2503.13657",
+            )
+        )
+        (self.root / "notes/second.md").write_text(second, encoding="utf-8")
+        with self.tracker.open("a", encoding="utf-8") as f:
+            f.write("| MA-002 | 多 Agent | 2025 | Example sibling | TO_READ | skimmed | [note](notes/second.md) | 阅读 |\n")
+        self.assertEqual(self.check(), [])
+
+    def test_version_metadata_is_independent_from_source_identity(self):
+        base = self.note.read_text(encoding="utf-8").replace(
+            "https://example.com/paper", "https://arxiv.org/abs/2503.13657v1"
+        ).replace("- Status：", "- Version：v1 (abs)\n- Status：")
+        self.note.write_text(base, encoding="utf-8")
+        second = (
+            base.replace("MA-001", "MA-002")
+            .replace("v1 (abs)", "v3 (html)")
+            .replace("/abs/2503.13657v1", "/html/2503.13657v3")
+        )
+        (self.root / "notes/second.md").write_text(second, encoding="utf-8")
+        with self.tracker.open("a", encoding="utf-8") as f:
+            f.write("| MA-002 | 多 Agent | 2025 | Other title | TO_READ | skimmed | [note](notes/second.md) | 阅读 |\n")
+        errors = "\n".join(self.check())
+        self.assertIn("duplicate paper source arxiv:2503.13657", errors)
+        self.assertIn("- Version：v1 (abs)", self.note.read_text(encoding="utf-8"))
+        self.assertIn("- Version：v3 (html)", (self.root / "notes/second.md").read_text(encoding="utf-8"))
+
     def test_optional_artifacts_directory_and_short_note(self):
         (self.root / "artifacts").rmdir()
         self.assertEqual(self.check(), [])
