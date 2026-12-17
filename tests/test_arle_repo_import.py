@@ -209,5 +209,71 @@ class RepoImportAcceptanceTests(RepoImportTestCase):
         self.assertEqual(len(after_rows), 30)
 
 
+class RepoImportIdempotencyAndSearchTests(RepoImportTestCase):
+    def snapshot_database(self):
+        return {
+            table: sorted(tuple(row) for row in self.query(f"SELECT * FROM {table}"))
+            for table in ("works", "work_aliases", "work_citations", "schema_migrations")
+        }
+
+    def test_second_import_is_unchanged_and_adds_no_rows(self):
+        first = self.invoke_ok("import-repo", "--repo", ROOT)
+        self.assertEqual(first["data"]["registered"], 30)
+        before = self.snapshot_database()
+
+        second = self.invoke_ok("import-repo", "--repo", ROOT)
+
+        self.assertEqual(
+            second["data"],
+            {
+                "registered": 0,
+                "unchanged": 30,
+                "conflicts": 0,
+                "applied": True,
+                "total_works": 30,
+                "total_citekeys": 30,
+            },
+        )
+        self.assertEqual(self.snapshot_database(), before)
+        self.assertEqual(self.query("SELECT COUNT(*) FROM works")[0][0], 30)
+        self.assertEqual(self.query("SELECT COUNT(*) FROM work_citations")[0][0], 30)
+
+    def test_search_after_import_finds_repo_id_title_and_citekey(self):
+        self.invoke_ok("import-repo", "--repo", ROOT)
+
+        by_repo_id = self.invoke_ok("search-papers", "--query", "MA-001")
+        self.assertEqual(by_repo_id["data"]["total"], 1)
+        work = by_repo_id["data"]["works"][0]
+        self.assertEqual(work["repo_paper_id"], "MA-001")
+        self.assertEqual(work["title"], "Why Do Multi-Agent LLM Systems Fail?")
+        self.assertEqual(
+            set(work), {"work_id", "title", "year", "aliases", "repo_paper_id"}
+        )
+
+        by_title = self.invoke_ok(
+            "search-papers", "--query", "Why Do Multi-Agent LLM Systems Fail?"
+        )
+        self.assertEqual(by_title["data"]["total"], 1)
+        self.assertEqual(by_title["data"]["works"][0]["work_id"], work["work_id"])
+
+        by_citekey = self.invoke_ok("search-papers", "--query", "cemri2025mast")
+        self.assertEqual(by_citekey["data"]["total"], 1)
+        self.assertEqual(by_citekey["data"]["works"][0]["repo_paper_id"], "MA-001")
+
+        by_title_fragment = self.invoke_ok("search-papers", "--query", "MultiAgentBench")
+        self.assertEqual(by_title_fragment["data"]["total"], 1)
+        self.assertEqual(
+            by_title_fragment["data"]["works"][0]["repo_paper_id"], "MA-002"
+        )
+
+        by_other_citekey = self.invoke_ok(
+            "search-papers", "--query", "zheng2026lifelongroadmap"
+        )
+        self.assertEqual(by_other_citekey["data"]["total"], 1)
+        self.assertEqual(
+            by_other_citekey["data"]["works"][0]["repo_paper_id"], "CL-001"
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
