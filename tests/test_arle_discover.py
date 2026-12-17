@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import sys
 import unittest
+import urllib.error
 import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
@@ -334,6 +335,226 @@ class OpenAlexDiscoveryTests(unittest.TestCase):
         self.assertEqual(
             [candidate.openalex_id for candidate in result.candidates],
             ["W1", "W2"],
+        )
+
+    def test_429_then_200_retries_once_and_honours_retry_after(self):
+        transport = FakeTransport(
+            FakeResponse(429, headers={"Retry-After": "2"}),
+            FakeResponse(200, payload=oa_payload([oa_work("W1", "Recovered")])),
+        )
+        sleeps = []
+
+        result = openalex.discover_works(
+            "q",
+            limit=1,
+            transport=transport,
+            sleep=sleeps.append,
+            now=lambda: FIXED_NOW,
+        )
+
+        self.assertEqual([c.openalex_id for c in result.candidates], ["W1"])
+        self.assertEqual(len(transport.requests), 2)
+        self.assertEqual(sleeps, [2.0])
+
+    def test_5xx_twice_then_200_uses_both_retries(self):
+        transport = FakeTransport(
+            FakeResponse(500),
+            FakeResponse(503),
+            FakeResponse(200, payload=oa_payload([oa_work("W1", "Recovered")])),
+        )
+        sleeps = []
+
+        result = openalex.discover_works(
+            "q", transport=transport, sleep=sleeps.append, now=lambda: FIXED_NOW
+        )
+
+        self.assertEqual([c.openalex_id for c in result.candidates], ["W1"])
+        self.assertEqual(len(transport.requests), 3)
+        self.assertEqual(len(sleeps), 2)
+        self.assertTrue(all(0 < delay <= 30.0 for delay in sleeps))
+
+    def test_retries_stop_after_two_retries_and_report_http_error(self):
+        transport = FakeTransport(FakeResponse(500))
+        sleeps = []
+
+        with self.assertRaises(ArleError) as caught:
+            openalex.discover_works(
+                "q", transport=transport, sleep=sleeps.append, now=lambda: FIXED_NOW
+            )
+
+        self.assertEqual(caught.exception.code, "openalex_http_error")
+        self.assertEqual(len(transport.requests), 3)
+        self.assertEqual(len(sleeps), 2)
+
+    def test_retry_after_is_capped_at_thirty_seconds(self):
+        transport = FakeTransport(
+            FakeResponse(429, headers={"Retry-After": "9999"}),
+            FakeResponse(200, payload=oa_payload([])),
+        )
+        sleeps = []
+
+        openalex.discover_works(
+            "q", transport=transport, sleep=sleeps.append, now=lambda: FIXED_NOW
+        )
+
+        self.assertEqual(sleeps, [30.0])
+        self.assertEqual(openalex.MAX_RETRY_AFTER_SECONDS, 30.0)
+        self.assertEqual(openalex.MAX_RETRIES, 2)
+
+    def test_non_retryable_4xx_is_reported_without_retry(self):
+        transport = FakeTransport(FakeResponse(400))
+        sleeps = []
+
+        with self.assertRaises(ArleError) as caught:
+            openalex.discover_works(
+                "q", transport=transport, sleep=sleeps.append, now=lambda: FIXED_NOW
+            )
+
+        self.assertEqual(caught.exception.code, "openalex_http_error")
+        self.assertEqual(len(transport.requests), 1)
+        self.assertEqual(sleeps, [])
+
+    def test_urllib_httperror_429_is_retried(self):
+        error = urllib.error.HTTPError(
+            "https://api.openalex.org/works?search=q&per_page=1",
+            429,
+            "Too Many Requests",
+            {"Retry-After": "1"},
+            None,
+        )
+        transport = FakeTransport(
+            error,
+            FakeResponse(200, payload=oa_payload([oa_work("W1", "Recovered")])),
+        )
+        sleeps = []
+
+        result = openalex.discover_works(
+            "q", limit=1, transport=transport, sleep=sleeps.append, now=lambda: FIXED_NOW
+        )
+
+        self.assertEqual([c.openalex_id for c in result.candidates], ["W1"])
+        self.assertEqual(len(transport.requests), 2)
+        self.assertEqual(sleeps, [1.0])
+
+    def test_invalid_json_is_reported_as_openalex_invalid_json(self):
+        transport = FakeTransport(FakeResponse(body=b"<html>not json</html>"))
+        sleeps = []
+
+        with self.assertRaises(ArleError) as caught:
+            openalex.discover_works(
+                "q", transport=transport, sleep=sleeps.append, now=lambda: FIXED_NOW
+            )
+
+        self.assertEqual(caught.exception.code, "openalex_invalid_json")
+        self.assertEqual(len(transport.requests), 1)
+        self.assertEqual(sleeps, [])
+
+    def test_invalid_response_shapes_are_reported_as_invalid_response(self):
+        payloads = [
+            [],
+            {"results": "not-a-list"},
+            {"results": [{"title": "no id"}]},
+            {"results": [None]},
+        ]
+        for payload in payloads:
+            with self.subTest(payload=payload):
+                transport = FakeTransport(FakeResponse(payload=payload))
+                with self.assertRaises(ArleError) as caught:
+                    openalex.discover_works(
+                        "q", transport=transport, now=lambda: FIXED_NOW
+                    )
+                self.assertEqual(caught.exception.code, "openalex_invalid_response")
+
+    def test_timeout_is_reported_without_retry(self):
+        transport = FakeTransport(TimeoutError("timed out"))
+        sleeps = []
+
+        with self.assertRaises(ArleError) as caught:
+            openalex.discover_works(
+                "q", transport=transport, sleep=sleeps.append, now=lambda: FIXED_NOW
+            )
+
+        self.assertEqual(caught.exception.code, "openalex_timeout")
+        self.assertEqual(len(transport.requests), 1)
+        self.assertEqual(sleeps, [])
+
+    def test_urlerror_timeout_is_reported_as_timeout_without_retry(self):
+        transport = FakeTransport(urllib.error.URLError(TimeoutError("timed out")))
+        sleeps = []
+
+        with self.assertRaises(ArleError) as caught:
+            openalex.discover_works(
+                "q", transport=transport, sleep=sleeps.append, now=lambda: FIXED_NOW
+            )
+
+        self.assertEqual(caught.exception.code, "openalex_timeout")
+        self.assertEqual(len(transport.requests), 1)
+        self.assertEqual(sleeps, [])
+
+    def test_non_timeout_urlerror_is_reported_as_unreachable_without_retry(self):
+        transport = FakeTransport(urllib.error.URLError("connection refused"))
+        sleeps = []
+
+        with self.assertRaises(ArleError) as caught:
+            openalex.discover_works(
+                "q", transport=transport, sleep=sleeps.append, now=lambda: FIXED_NOW
+            )
+
+        self.assertEqual(caught.exception.code, "openalex_unreachable")
+        self.assertEqual(len(transport.requests), 1)
+        self.assertEqual(sleeps, [])
+
+    def test_api_key_env_is_bearer_header_only_and_never_logged(self):
+        secret = "super-secret-openalex-key-123"
+        transport = FakeTransport(FakeResponse(200, payload=oa_payload([])))
+
+        with self.assertLogs("arle.providers.openalex", level="DEBUG") as captured:
+            openalex.discover_works(
+                "q",
+                transport=transport,
+                environ={openalex.API_KEY_ENV_VAR: secret},
+                now=lambda: FIXED_NOW,
+            )
+
+        request = transport.requests[0]
+        self.assertEqual(request.get_header("Authorization"), f"Bearer {secret}")
+        self.assertNotIn(secret, request.full_url)
+        self.assertNotIn("api_key", urllib.parse.parse_qs(
+            urllib.parse.urlsplit(request.full_url).query
+        ))
+        self.assertNotIn(secret, "\n".join(captured.output))
+
+    def test_api_key_is_absent_from_error_messages_and_logs_after_retries(self):
+        secret = "super-secret-openalex-key-456"
+        transport = FakeTransport(FakeResponse(500))
+
+        with self.assertLogs("arle.providers.openalex", level="DEBUG") as captured:
+            with self.assertRaises(ArleError) as caught:
+                openalex.discover_works(
+                    "q",
+                    transport=transport,
+                    environ={openalex.API_KEY_ENV_VAR: secret},
+                    sleep=lambda _delay: None,
+                    now=lambda: FIXED_NOW,
+                )
+
+        self.assertEqual(caught.exception.code, "openalex_http_error")
+        self.assertNotIn(secret, caught.exception.message)
+        self.assertNotIn(secret, "\n".join(captured.output))
+
+    def test_explicit_api_key_argument_wins_over_environment(self):
+        transport = FakeTransport(FakeResponse(200, payload=oa_payload([])))
+
+        openalex.discover_works(
+            "q",
+            api_key="explicit-key-xyz",
+            environ={openalex.API_KEY_ENV_VAR: "environment-key-xyz"},
+            transport=transport,
+            now=lambda: FIXED_NOW,
+        )
+
+        self.assertEqual(
+            transport.requests[0].get_header("Authorization"), "Bearer explicit-key-xyz"
         )
 
 
