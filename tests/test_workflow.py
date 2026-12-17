@@ -202,6 +202,117 @@ class WorkflowTest(unittest.TestCase):
         )
         self.assertTrue(any("invalid paper ID" in error for error in self.check()))
 
+    def test_validate_accepts_explicit_root_and_tracker(self) -> None:
+        broken_root = self.root / "missing-root"
+        broken_tracker = self.root / "missing-papers.md"
+        with mock.patch.object(workflow, "ROOT", broken_root), mock.patch.object(
+            workflow, "TRACKER", broken_tracker
+        ), mock.patch.object(workflow, "REQUIRED_FILES", set()):
+            self.assertEqual(workflow.validate(self.root, self.tracker), [])
+
+    def test_transition_uses_explicit_root_and_tracker(self) -> None:
+        with mock.patch.object(workflow, "ROOT", self.root / "missing-root"), mock.patch.object(
+            workflow, "TRACKER", self.root / "missing-papers.md"
+        ), mock.patch.object(workflow, "REQUIRED_FILES", set()):
+            result = workflow.transition(
+                "MA-001", "SKIMMED", None, root=self.root, tracker=self.tracker
+            )
+
+        self.assertEqual(result, 0)
+        self.assertIn("- Status：SKIMMED", self.note.read_text(encoding="utf-8"))
+
+    def test_broken_link_reason_fails_without_changing_original_bytes(self) -> None:
+        tracker_before = self.tracker.read_bytes()
+        note_before = self.note.read_bytes()
+
+        with mock.patch.object(workflow, "REQUIRED_FILES", set()):
+            result = workflow.transition("MA-001", "ARCHIVED", "见 [缺失](missing.md)")
+
+        self.assertEqual(result, 1)
+        self.assertEqual(self.tracker.read_bytes(), tracker_before)
+        self.assertEqual(self.note.read_bytes(), note_before)
+        self.assertFalse((self.root / "papers.md.lock").exists())
+        self.assertEqual(list(self.root.glob("*.tmp")), [])
+
+    def test_second_replace_failure_restores_original_bytes_and_releases_lock(self) -> None:
+        tracker_before = self.tracker.read_bytes()
+        note_before = self.note.read_bytes()
+        original_replace = Path.replace
+        replace_calls: list[Path] = []
+
+        def fail_on_second_replace(source: Path, target: Path) -> Path:
+            replace_calls.append(target)
+            if len(replace_calls) == 2:
+                raise OSError("simulated second replace failure")
+            return original_replace(source, target)
+
+        with mock.patch.object(workflow, "REQUIRED_FILES", set()), mock.patch.object(
+            Path, "replace", fail_on_second_replace
+        ):
+            result = workflow.transition("MA-001", "SKIMMED", None)
+
+        self.assertEqual(result, 1)
+        self.assertEqual(len(replace_calls), 2)
+        self.assertEqual(self.tracker.read_bytes(), tracker_before)
+        self.assertEqual(self.note.read_bytes(), note_before)
+        self.assertFalse((self.root / "papers.md.lock").exists())
+        self.assertEqual(list(self.root.glob("*.tmp")), [])
+
+    def test_existing_transition_lock_refuses_without_changing_files(self) -> None:
+        lock = self.tracker.with_name(self.tracker.name + ".lock")
+        lock.write_text("held by another transition\n", encoding="utf-8")
+        tracker_before = self.tracker.read_bytes()
+        note_before = self.note.read_bytes()
+
+        with mock.patch.object(workflow, "REQUIRED_FILES", set()):
+            result = workflow.transition("MA-001", "SKIMMED", None)
+
+        self.assertEqual(result, 1)
+        self.assertEqual(lock.read_text(encoding="utf-8"), "held by another transition\n")
+        self.assertEqual(self.tracker.read_bytes(), tracker_before)
+        self.assertEqual(self.note.read_bytes(), note_before)
+
+    def test_invalid_reason_leaves_both_files_byte_identical(self) -> None:
+        tracker_before = self.tracker.read_bytes()
+        note_before = self.note.read_bytes()
+        for reason in ("", "   ", "证据不足 | 暂停", "第一行\n第二行"):
+            with self.subTest(reason=reason):
+                with mock.patch.object(workflow, "REQUIRED_FILES", set()):
+                    result = workflow.transition("MA-001", "ARCHIVED", reason)
+                self.assertEqual(result, 1)
+                self.assertEqual(self.tracker.read_bytes(), tracker_before)
+                self.assertEqual(self.note.read_bytes(), note_before)
+                self.assertFalse((self.root / "papers.md.lock").exists())
+
+    def test_reason_is_written_only_to_history_and_keeps_next_step(self) -> None:
+        with mock.patch.object(workflow, "REQUIRED_FILES", set()):
+            result = workflow.transition("MA-001", "ARCHIVED", "证据不足，暂缓")
+
+        self.assertEqual(result, 0)
+        row = next(
+            line for line in self.tracker.read_text(encoding="utf-8").splitlines()
+            if line.startswith("| MA-001 |")
+        )
+        cells = [cell.strip() for cell in row.strip("|").split("|")]
+        self.assertEqual(cells[4], "ARCHIVED")
+        self.assertEqual(cells[7], "精读")
+        self.assertNotIn("证据不足，暂缓", self.tracker.read_text(encoding="utf-8"))
+        self.assertIn("Status TO_READ → ARCHIVED；证据不足，暂缓", self.note.read_text(encoding="utf-8"))
+        self.assertEqual(self.check(), [])
+        self.assertFalse((self.root / "papers.md.lock").exists())
+
+    def test_repeated_transition_is_idempotent_and_valid(self) -> None:
+        with mock.patch.object(workflow, "REQUIRED_FILES", set()):
+            self.assertEqual(workflow.transition("MA-001", "DEEP_READ", "确认精读"), 0)
+            after_first = (self.tracker.read_bytes(), self.note.read_bytes())
+            self.assertEqual(workflow.transition("MA-001", "DEEP_READ", "确认精读"), 0)
+            self.assertEqual(self.check(), [])
+
+        self.assertEqual((self.tracker.read_bytes(), self.note.read_bytes()), after_first)
+        self.assertEqual(self.note.read_text(encoding="utf-8").count("Status TO_READ → DEEP_READ"), 1)
+        self.assertEqual(list(self.root.glob("*.tmp")), [])
+        self.assertFalse((self.root / "papers.md.lock").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4,8 +4,11 @@
 from __future__ import annotations
 
 import argparse
+import os
 import re
+import shutil
 import sys
+import tempfile
 from collections import Counter
 from datetime import date
 from pathlib import Path
@@ -42,9 +45,17 @@ MARKDOWN_LINK_PATTERN = re.compile(r"(?<!!)\[[^\]]+\]\(([^)]+)\)")
 NOTE_LINK_PATTERN = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
 
 
-def table_rows() -> list[tuple[int, list[str]]]:
+def _resolve_paths(root: Path | None = None, tracker: Path | None = None) -> tuple[Path, Path]:
+    return (
+        ROOT if root is None else Path(root),
+        TRACKER if tracker is None else Path(tracker),
+    )
+
+
+def table_rows(tracker: Path | None = None) -> list[tuple[int, list[str]]]:
+    tracker = TRACKER if tracker is None else tracker
     rows: list[tuple[int, list[str]]] = []
-    for line_number, line in enumerate(TRACKER.read_text(encoding="utf-8").splitlines(), 1):
+    for line_number, line in enumerate(tracker.read_text(encoding="utf-8").splitlines(), 1):
         if not line.startswith("|"):
             continue
         cells = [cell.strip() for cell in line.strip("|").split("|")]
@@ -54,20 +65,21 @@ def table_rows() -> list[tuple[int, list[str]]]:
     return rows
 
 
-def validate() -> list[str]:
+def validate(root: Path | None = None, tracker: Path | None = None) -> list[str]:
+    root, tracker = _resolve_paths(root, tracker)
     errors: list[str] = []
     for relative_path in sorted(REQUIRED_FILES):
-        if not (ROOT / relative_path).is_file():
+        if not (root / relative_path).is_file():
             errors.append(f"missing required file: {relative_path}")
 
-    if not TRACKER.is_file():
+    if not tracker.is_file():
         return errors
 
-    tracker: dict[str, tuple[str, str, Path]] = {}
+    tracker_rows: dict[str, tuple[str, str, Path]] = {}
     titles: set[str] = set()
     sources: set[str] = set()
     note_paths: set[Path] = set()
-    for line_number, cells in table_rows():
+    for line_number, cells in table_rows(tracker):
         if len(cells) != 8:
             errors.append(f"papers.md:{line_number}: expected 8 columns, found {len(cells)}")
             continue
@@ -75,7 +87,7 @@ def validate() -> list[str]:
         paper_id, status, evidence = cells[0], cells[4], cells[5]
         if not PAPER_ID_PATTERN.fullmatch(paper_id):
             errors.append(f"papers.md:{line_number}: invalid paper ID {paper_id!r}")
-        elif paper_id in tracker:
+        elif paper_id in tracker_rows:
             errors.append(f"papers.md:{line_number}: duplicate paper ID {paper_id}")
 
         if status not in STATUSES | LEGACY_STATUSES:
@@ -91,18 +103,18 @@ def validate() -> list[str]:
         if not link_match:
             errors.append(f"papers.md:{line_number}: note column has no Markdown link")
             continue
-        note_path = ROOT / link_match.group(1)
+        note_path = root / link_match.group(1)
         if note_path.resolve() in note_paths:
             errors.append(f"papers.md:{line_number}: duplicate canonical note path")
         note_paths.add(note_path.resolve())
         if not note_path.is_file():
             errors.append(f"papers.md:{line_number}: missing note {link_match.group(1)!r}")
-        tracker[paper_id] = (status, evidence, note_path)
+        tracker_rows[paper_id] = (status, evidence, note_path)
 
     note_ids: set[str] = set()
-    for note in sorted((ROOT / "notes").rglob("*.md")):
+    for note in sorted((root / "notes").rglob("*.md")):
         content = note.read_text(encoding="utf-8")
-        relative_path = note.relative_to(ROOT)
+        relative_path = note.relative_to(root)
 
         id_match = re.search(r"^- ID：\s*(\S+)", content, re.MULTILINE)
         if not id_match:
@@ -113,7 +125,7 @@ def validate() -> list[str]:
             errors.append(f"{relative_path}: duplicate note ID {paper_id}")
         note_ids.add(paper_id)
 
-        if paper_id not in tracker:
+        if paper_id not in tracker_rows:
             errors.append(f"{relative_path}: ID {paper_id} is absent from papers.md")
             continue
 
@@ -121,7 +133,7 @@ def validate() -> list[str]:
         note_evidence_match = re.search(
             r"^- Evidence level：\s*([a-z-]+)", content, re.MULTILINE
         )
-        tracker_status, tracker_evidence, tracker_note = tracker[paper_id]
+        tracker_status, tracker_evidence, tracker_note = tracker_rows[paper_id]
 
         if not note_status_match:
             errors.append(f"{relative_path}: missing metadata Status")
@@ -157,18 +169,18 @@ def validate() -> list[str]:
         if not source_match:
             errors.append(f"{relative_path}: Paper must use an HTTP(S) source URL")
 
-    for paper_id in sorted(set(tracker) - note_ids):
+    for paper_id in sorted(set(tracker_rows) - note_ids):
         errors.append(f"papers.md: {paper_id} has no canonical note under notes/")
 
-    for artifact_dir in sorted((ROOT / "artifacts").glob("*")):
+    for artifact_dir in sorted((root / "artifacts").glob("*")):
         if artifact_dir.is_dir() and not PAPER_ID_PATTERN.fullmatch(artifact_dir.name):
             errors.append(f"artifacts/{artifact_dir.name}: directory must use a paper ID")
-        elif artifact_dir.is_dir() and artifact_dir.name not in tracker:
+        elif artifact_dir.is_dir() and artifact_dir.name not in tracker_rows:
             errors.append(
                 f"artifacts/{artifact_dir.name}: paper ID is absent from papers.md"
             )
 
-    for markdown_file in sorted(ROOT.rglob("*.md")):
+    for markdown_file in sorted(root.rglob("*.md")):
         if ".git" in markdown_file.parts:
             continue
         content = markdown_file.read_text(encoding="utf-8")
@@ -177,10 +189,10 @@ def validate() -> list[str]:
             if not target or target.startswith(("http://", "https://", "mailto:")):
                 continue
             if not (markdown_file.parent / target).resolve().exists():
-                relative_path = markdown_file.relative_to(ROOT)
+                relative_path = markdown_file.relative_to(root)
                 errors.append(f"{relative_path}: broken local link {target!r}")
 
-    readme = ROOT / "README.md"
+    readme = root / "README.md"
     if readme.is_file():
         content = readme.read_text(encoding="utf-8")
         status_pattern = r"\b(?:TO_READ|SKIMMED|DEEP_READ|ARCHIVED|DROPPED|REPRODUCING|REPRODUCED)\b"
@@ -192,24 +204,24 @@ def validate() -> list[str]:
     return errors
 
 
-def compatibility_warnings() -> list[str]:
+def compatibility_warnings(tracker: Path | None = None) -> list[str]:
     warnings = []
-    for _, cells in table_rows():
+    for _, cells in table_rows(tracker):
         if len(cells) == 8 and (cells[4] in LEGACY_STATUSES or cells[5] in LEGACY_EVIDENCE_LEVELS):
             warnings.append(f"{cells[0]}: legacy {cells[4]} / {cells[5]}; explicit migration required (WORKFLOW.md)")
     return warnings
 
 
-def print_validation() -> int:
-    errors = validate()
+def print_validation(root: Path | None = None, tracker: Path | None = None) -> int:
+    errors = validate(root, tracker)
     if errors:
         print("Repository validation failed:")
         for error in errors:
             print(f"- {error}")
         return 1
-    for warning in compatibility_warnings():
+    for warning in compatibility_warnings(tracker):
         print(f"Warning: {warning}")
-    print(f"Repository validation passed: {len(table_rows())} papers checked.")
+    print(f"Repository validation passed: {len(table_rows(tracker))} papers checked.")
     return 0
 
 
@@ -235,8 +247,102 @@ def print_status() -> int:
     return 0
 
 
-def transition(paper_id: str, new_status: str, reason: str | None) -> int:
-    errors = validate()
+def transition_lock_path(tracker: Path | None = None) -> Path:
+    tracker = TRACKER if tracker is None else Path(tracker)
+    return tracker.with_name(tracker.name + ".lock")
+
+
+def transition(
+    paper_id: str,
+    new_status: str,
+    reason: str | None,
+    *,
+    root: Path | None = None,
+    tracker: Path | None = None,
+) -> int:
+    """Apply one transition under an exclusive lock, validating staged content first."""
+    root, tracker = _resolve_paths(root, tracker)
+    lock_path = transition_lock_path(tracker)
+    try:
+        lock_file = lock_path.open("x", encoding="utf-8")
+    except FileExistsError:
+        print(f"Another transition is already in progress: {lock_path}")
+        return 1
+    except OSError as error:
+        print(f"Cannot create transition lock {lock_path}: {error}")
+        return 1
+    try:
+        with lock_file:
+            lock_file.write(f"pid={os.getpid()}\n")
+        return _transition_locked(paper_id, new_status, reason, root, tracker)
+    finally:
+        lock_path.unlink(missing_ok=True)
+
+
+def _staged_validation_errors(
+    root: Path,
+    tracker: Path,
+    note_path: Path,
+    tracker_content: str,
+    note_content: str,
+) -> list[str]:
+    with tempfile.TemporaryDirectory(prefix="arle-transition-") as staging_dir:
+        staging_root = Path(staging_dir) / "root"
+        shutil.copytree(
+            root,
+            staging_root,
+            ignore=shutil.ignore_patterns(".git", "__pycache__"),
+        )
+        try:
+            staged_tracker = staging_root / tracker.resolve().relative_to(root.resolve())
+        except ValueError:
+            staged_tracker = Path(staging_dir) / tracker.name
+        staged_note = staging_root / note_path.resolve().relative_to(root.resolve())
+        staged_tracker.write_text(tracker_content, encoding="utf-8")
+        staged_note.write_text(note_content, encoding="utf-8")
+        return validate(root=staging_root, tracker=staged_tracker)
+
+
+def _replace_with_rollback(
+    tracker: Path,
+    note_path: Path,
+    tracker_content: str,
+    note_content: str,
+) -> str | None:
+    """Replace tracker then note; restore recorded bytes on an Exception."""
+    original_tracker = tracker.read_bytes()
+    original_note = note_path.read_bytes()
+    tracker_tmp = tracker.with_name(tracker.name + ".tmp")
+    note_tmp = note_path.with_name(note_path.name + ".tmp")
+    try:
+        tracker_tmp.write_text(tracker_content, encoding="utf-8")
+        note_tmp.write_text(note_content, encoding="utf-8")
+        tracker_tmp.replace(tracker)
+        note_tmp.replace(note_path)
+    except Exception as error:
+        try:
+            tracker.write_bytes(original_tracker)
+            note_path.write_bytes(original_note)
+        except OSError as rollback_error:
+            return (
+                "Transition failed and the original files could not be fully restored: "
+                f"{rollback_error}"
+            )
+        return f"Transition failed; original file contents restored: {error}"
+    finally:
+        tracker_tmp.unlink(missing_ok=True)
+        note_tmp.unlink(missing_ok=True)
+    return None
+
+
+def _transition_locked(
+    paper_id: str,
+    new_status: str,
+    reason: str | None,
+    root: Path,
+    tracker: Path,
+) -> int:
+    errors = validate(root, tracker)
     if errors:
         print("Refusing to update an invalid repository. Run validate first.")
         return 1
@@ -245,7 +351,7 @@ def transition(paper_id: str, new_status: str, reason: str | None) -> int:
         print(f"Unknown status: {new_status}")
         return 1
 
-    lines = TRACKER.read_text(encoding="utf-8").splitlines()
+    lines = tracker.read_text(encoding="utf-8").splitlines()
     matched_index: int | None = None
     matched_cells: list[str] | None = None
     for index, line in enumerate(lines):
@@ -287,7 +393,7 @@ def transition(paper_id: str, new_status: str, reason: str | None) -> int:
     if not note_match:
         print(f"Cannot resolve canonical note for {paper_id}")
         return 1
-    note_path = ROOT / note_match.group(1)
+    note_path = root / note_match.group(1)
     note_content = note_path.read_text(encoding="utf-8")
     updated_note, substitutions = re.subn(
         r"(^- Status：\s*).*$",
@@ -297,7 +403,7 @@ def transition(paper_id: str, new_status: str, reason: str | None) -> int:
         flags=re.MULTILINE,
     )
     if substitutions != 1:
-        print(f"Could not update Status metadata in {note_path.relative_to(ROOT)}")
+        print(f"Could not update Status metadata in {note_path.relative_to(root)}")
         return 1
 
     history = f"- {date.today().isoformat()}：Status {old_status} → {new_status}"
@@ -308,18 +414,27 @@ def transition(paper_id: str, new_status: str, reason: str | None) -> int:
     updated_note = updated_note.rstrip() + "\n\n" + history + "\n"
 
     matched_cells[4] = new_status
-    if reason:
-        matched_cells[7] = reason
     lines[matched_index] = "| " + " | ".join(matched_cells) + " |"
 
-    tracker_tmp = TRACKER.with_suffix(".md.tmp")
-    note_tmp = note_path.with_suffix(".md.tmp")
-    tracker_tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    note_tmp.write_text(updated_note, encoding="utf-8")
-    tracker_tmp.replace(TRACKER)
-    note_tmp.replace(note_path)
+    tracker_content = "\n".join(lines) + "\n"
+    staging_errors = _staged_validation_errors(
+        root, tracker, note_path, tracker_content, updated_note
+    )
+    if staging_errors:
+        print("Refusing to update: the staged transition fails validation.")
+        for error in staging_errors:
+            print(f"- {error}")
+        return 1
+
+    failure = _replace_with_rollback(
+        tracker, note_path, tracker_content, updated_note
+    )
+    if failure:
+        print(failure)
+        return 1
+
     print(f"Transitioned {paper_id}: {old_status} -> {new_status}")
-    return print_validation()
+    return print_validation(root=root, tracker=tracker)
 
 
 def parse_args() -> argparse.Namespace:
@@ -331,7 +446,7 @@ def parse_args() -> argparse.Namespace:
     transition_parser.add_argument("paper_id")
     transition_parser.add_argument("new_status")
     transition_parser.add_argument(
-        "--reason", help="record why the transition is being made in the tracker"
+        "--reason", help="record why the transition is being made in the note history"
     )
     return parser.parse_args()
 
