@@ -191,10 +191,16 @@ class ArleCliTestCase(unittest.TestCase):
         self.assertEqual(payload["warnings"], [])
         self.assertEqual(payload["errors"], [])
         self.assertTrue(self.db.is_file())
-        ledger = self.query(
-            "SELECT version, name FROM schema_migrations ORDER BY version"
-        )
-        self.assertEqual([tuple(row) for row in ledger], [("0001", "0001_initial")])
+        ledger = [
+            tuple(row)
+            for row in self.query(
+                "SELECT version, name FROM schema_migrations ORDER BY version"
+            )
+        ]
+        # The initial migration stays first and intact; later tickets append
+        # their own numbered migrations (T10 adds 0010_passages).
+        self.assertEqual(ledger[0], ("0001", "0001_initial"))
+        self.assertIn(("0010", "0010_passages"), ledger)
 
     def test_seed_then_search_hits_title_and_identifiers(self):
         seeded = self.seed(FIXTURE)
