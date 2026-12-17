@@ -42,7 +42,7 @@ Capture 只写 inbox；Register 查重后分配 ID、登记总表和唯一笔记
 - 共用规则在本仓库维护；Claude Code 通过 `CLAUDE.md` 引用，其他客户端先确认加载 `AGENTS.md`。模型名称不保证规则自动生效。
 - 本次重构合并后，普通笔记按阅读批次共用分支与 PR；公共规则、脚本、模板和迁移使用独立维护 PR。并行任务使用独立 worktree 并明确文件归属，不自动委派额外 Agent。
 - 所有修改都从最新 `main` 建立独立分支，通过 Pull Request 和自动检查后再合并；不得直接推送 `main`。
-- 修改论文笔记时，在同一个变更中同步 `papers.md`；元数据改变时同步 `references/library.bib`。
+- 修改论文笔记时，只改正文叙述（如 TL;DR、Method、Takeaways、个人理解或证据位置）无需同步 `papers.md`，避免无意义的同步修改；若 Status、Evidence、Next Step 或影响总表索引的元数据（方向、年份/会议、标题、笔记链接）改变，须在同一个变更中同步 `papers.md`；元数据改变时同步 `references/library.bib`。
 - 保留人工笔记。无法确认内容归属时，只追加有来源的补充，不静默改写原判断。
 
 ## 完整分析链
