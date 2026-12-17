@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import shutil
 import tempfile
 import unittest
@@ -85,6 +87,31 @@ class WorkflowTest(unittest.TestCase):
     def check(self):
         with mock.patch.object(workflow, "REQUIRED_FILES", set()):
             return workflow.validate()
+
+    def transition(self, status: str, reason: str | None = None, paper_id: str = "MA-001") -> int:
+        with mock.patch.object(workflow, "REQUIRED_FILES", set()):
+            return workflow.transition(paper_id, status, reason)
+
+    def make_archived_without_previous_status(self, previous: str | None = None) -> None:
+        self.tracker.write_text(
+            self.tracker.read_text(encoding="utf-8").replace("| TO_READ |", "| ARCHIVED |"),
+            encoding="utf-8",
+        )
+        note = self.note.read_text(encoding="utf-8").replace(
+            "- Status：TO_READ", "- Status：ARCHIVED"
+        )
+        if previous is not None:
+            lines = note.splitlines(keepends=True)
+            for index, line in enumerate(lines):
+                if line.startswith("- Status：ARCHIVED"):
+                    ending = "\r\n" if line.endswith("\r\n") else "\n"
+                    lines.insert(
+                        index + 1,
+                        "- Previous reading status：" + previous + ending,
+                    )
+                    break
+            note = "".join(lines)
+        self.note.write_text(note, encoding="utf-8")
 
     def test_direct_deep_read_and_history(self):
         with mock.patch.object(workflow, "REQUIRED_FILES", set()):
@@ -353,6 +380,230 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(self.note.read_text(encoding="utf-8").count("Status TO_READ → DEEP_READ"), 1)
         self.assertEqual(list(self.root.glob("*.tmp")), [])
         self.assertFalse((self.root / "papers.md.lock").exists())
+
+    def test_archive_persists_previous_status_and_rejects_downgrade_restore(self) -> None:
+        self.assertEqual(self.transition("DEEP_READ"), 0)
+        self.assertEqual(self.transition("ARCHIVED", "暂缓后续阅读"), 0)
+
+        archived_note = self.note.read_text(encoding="utf-8")
+        self.assertIn("- Previous reading status：DEEP_READ\n", archived_note)
+        self.assertIn("| ARCHIVED |", self.tracker.read_text(encoding="utf-8"))
+        self.assertEqual(self.check(), [])
+        archived_bytes = (self.tracker.read_bytes(), self.note.read_bytes())
+
+        for target in ("TO_READ", "SKIMMED"):
+            with self.subTest(target=target):
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    result = self.transition(target, "尝试绕过归档降级")
+                self.assertEqual(result, 1)
+                self.assertEqual(
+                    (self.tracker.read_bytes(), self.note.read_bytes()), archived_bytes
+                )
+                self.assertIn("Previous reading status", output.getvalue())
+        self.assertFalse((self.root / "papers.md.lock").exists())
+
+        self.assertEqual(self.transition("DEEP_READ", "恢复已确认精读进度"), 0)
+        restored_note = self.note.read_text(encoding="utf-8")
+        self.assertIn("- Status：DEEP_READ\n", restored_note)
+        self.assertNotIn("Previous reading status", restored_note)
+        self.assertIn("Status ARCHIVED → DEEP_READ", restored_note)
+        self.assertIn("Status DEEP_READ → ARCHIVED", restored_note)
+        self.assertIn("Status TO_READ → DEEP_READ", restored_note)
+        self.assertEqual(self.check(), [])
+
+    def test_skimmed_archive_restores_only_skimmed_across_repeated_archives(self) -> None:
+        self.assertEqual(self.transition("SKIMMED"), 0)
+        for _ in range(2):
+            self.assertEqual(self.transition("ARCHIVED", "暂缓"), 0)
+            self.assertIn(
+                "- Previous reading status：SKIMMED\n",
+                self.note.read_text(encoding="utf-8"),
+            )
+            self.assertEqual(self.transition("DEEP_READ", "跳级恢复"), 1)
+            self.assertEqual(self.transition("SKIMMED", "恢复速读进度"), 0)
+            self.assertIn("- Status：SKIMMED\n", self.note.read_text(encoding="utf-8"))
+            self.assertNotIn("Previous reading status", self.note.read_text(encoding="utf-8"))
+
+        self.assertEqual(self.transition("DEEP_READ"), 0)
+        self.assertEqual(self.transition("ARCHIVED", "再次归档"), 0)
+        self.assertIn(
+            "- Previous reading status：DEEP_READ\n",
+            self.note.read_text(encoding="utf-8"),
+        )
+        self.assertEqual(self.check(), [])
+
+    def test_restore_requires_previous_status_metadata_and_manual_migration(self) -> None:
+        self.make_archived_without_previous_status()
+        self.assertEqual(self.check(), [])
+        before = (self.tracker.read_bytes(), self.note.read_bytes())
+        self.assertTrue(
+            any("Previous reading status" in warning for warning in workflow.compatibility_warnings())
+        )
+
+        for target in ("TO_READ", "SKIMMED", "DEEP_READ"):
+            with self.subTest(target=target):
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    result = self.transition(target, "尝试恢复")
+                self.assertEqual(result, 1)
+                self.assertEqual(
+                    (self.tracker.read_bytes(), self.note.read_bytes()), before
+                )
+                message = output.getvalue()
+                self.assertIn("Previous reading status", message)
+                self.assertIn("manual migration", message)
+        self.assertFalse((self.root / "papers.md.lock").exists())
+        output = io.StringIO()
+        with mock.patch.object(workflow, "REQUIRED_FILES", set()), contextlib.redirect_stdout(output):
+            self.assertEqual(workflow.print_status(), 0)
+        self.assertIn("Archived: 1", output.getvalue())
+        self.assertIn("Archived previous reading status: missing=1", output.getvalue())
+
+    def test_restore_with_legacy_previous_status_is_refused_without_guessing(self) -> None:
+        base_tracker = self.tracker.read_text(encoding="utf-8")
+        base_note = self.note.read_text(encoding="utf-8")
+        for previous in sorted(workflow.LEGACY_STATUSES):
+            with self.subTest(previous=previous):
+                self.tracker.write_text(base_tracker, encoding="utf-8")
+                self.note.write_text(base_note, encoding="utf-8")
+                self.make_archived_without_previous_status(previous)
+                self.assertEqual(self.check(), [])
+                before = (self.tracker.read_bytes(), self.note.read_bytes())
+                self.assertTrue(
+                    any(
+                        "legacy Previous reading status" in warning
+                        for warning in workflow.compatibility_warnings()
+                    )
+                )
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    result = self.transition("DEEP_READ", "尝试恢复")
+                self.assertEqual(result, 1)
+                self.assertEqual(
+                    (self.tracker.read_bytes(), self.note.read_bytes()), before
+                )
+                self.assertIn("manual migration", output.getvalue())
+
+    def test_invalid_previous_status_metadata_is_a_validation_error(self) -> None:
+        self.make_archived_without_previous_status("ARCHIVED")
+        self.assertIn(
+            "invalid Previous reading status 'ARCHIVED'",
+            "\n".join(self.check()),
+        )
+
+    def test_previous_status_metadata_is_removed_on_restore_and_rejected_when_active(self) -> None:
+        self.make_archived_without_previous_status("DEEP_READ")
+        self.assertEqual(self.check(), [])
+        self.assertEqual(self.transition("DEEP_READ", "恢复"), 0)
+        self.assertNotIn("Previous reading status", self.note.read_text(encoding="utf-8"))
+        self.assertEqual(self.check(), [])
+        self.note.write_text(
+            self.note.read_text(encoding="utf-8").replace(
+                "- Status：DEEP_READ\n",
+                "- Status：DEEP_READ\n- Previous reading status：TO_READ\n",
+            ),
+            encoding="utf-8",
+        )
+        self.assertIn("only valid while Status is ARCHIVED", "\n".join(self.check()))
+
+    def test_history_is_inserted_inside_existing_section_and_keeps_later_sections(self) -> None:
+        heading = "## 6. Reading History (Optional)"
+        appendix = "## 7. Appendix\n\n人工附录，不应被移动。\n"
+        self.note.write_text(
+            self.note.read_text(encoding="utf-8")
+            + "\n"
+            + heading
+            + "\n\n- 2026-01-01：旧记录仍保留\n\n"
+            + appendix,
+            encoding="utf-8",
+        )
+        self.assertEqual(self.transition("SKIMMED"), 0)
+        self.assertEqual(self.transition("DEEP_READ"), 0)
+        content = self.note.read_text(encoding="utf-8")
+        self.assertEqual(content.count(heading), 1)
+        self.assertEqual(content[content.index("## 7. Appendix") :], appendix)
+        history = content[content.index(heading) : content.index("## 7. Appendix")]
+        self.assertIn("- 2026-01-01：旧记录仍保留", history)
+        self.assertIn("Status TO_READ → SKIMMED", history)
+        self.assertIn("Status SKIMMED → DEEP_READ", history)
+        self.assertEqual(self.check(), [])
+
+    def test_existing_history_heading_variants_are_reused_without_rebuilding(self) -> None:
+        base_note = self.note.read_text(encoding="utf-8")
+        base_tracker = self.tracker.read_text(encoding="utf-8")
+        for heading in (
+            "## Reading History",
+            "## 4. Reading History（可选）",
+            "## 3. Reading history",
+        ):
+            with self.subTest(heading=heading):
+                self.tracker.write_text(base_tracker, encoding="utf-8")
+                self.note.write_text(
+                    base_note
+                    + "\n"
+                    + heading
+                    + "\n\n- 旧记录\n\n## Appendix\n\n附录。\n",
+                    encoding="utf-8",
+                )
+                self.assertEqual(self.transition("SKIMMED"), 0)
+                content = self.note.read_text(encoding="utf-8")
+                self.assertEqual(content.count(heading), 1)
+                self.assertEqual(content.count("## 6. Reading History (Optional)"), 0)
+                self.assertIn("Status TO_READ → SKIMMED", content)
+                self.assertLess(content.index("- 旧记录"), content.index("Status TO_READ → SKIMMED"))
+                self.assertLess(content.index("Status TO_READ → SKIMMED"), content.index("## Appendix"))
+                self.assertEqual(content[content.index("## Appendix") :], "## Appendix\n\n附录。\n")
+                self.assertEqual(self.check(), [])
+
+    def test_missing_history_section_is_created_once(self) -> None:
+        self.assertNotIn("Reading History", self.note.read_text(encoding="utf-8"))
+        self.assertEqual(self.transition("SKIMMED"), 0)
+        first = self.note.read_text(encoding="utf-8")
+        self.assertEqual(first.count("## 6. Reading History (Optional)"), 1)
+        self.assertEqual(self.transition("DEEP_READ"), 0)
+        content = self.note.read_text(encoding="utf-8")
+        self.assertEqual(content.count("## 6. Reading History (Optional)"), 1)
+        self.assertIn("Status TO_READ → SKIMMED", content)
+        self.assertIn("Status SKIMMED → DEEP_READ", content)
+        self.assertLess(content.index("Status TO_READ → SKIMMED"), content.index("Status SKIMMED → DEEP_READ"))
+        self.assertEqual(self.check(), [])
+
+    def test_status_reports_archived_count_and_previous_status_distribution(self) -> None:
+        second_note = (
+            self.note.read_text(encoding="utf-8")
+            .replace("MA-001", "MA-002")
+            .replace("https://example.com/paper", "https://example.com/second")
+        )
+        (self.root / "notes/second.md").write_text(second_note, encoding="utf-8")
+        with self.tracker.open("a", encoding="utf-8") as handle:
+            handle.write(
+                "| MA-002 | 多 Agent | 2025 | Second | TO_READ | skimmed | "
+                "[导读](notes/second.md) | 精读 |\n"
+            )
+        self.assertEqual(self.transition("DEEP_READ", None, "MA-001"), 0)
+        self.assertEqual(self.transition("SKIMMED", None, "MA-002"), 0)
+        self.assertEqual(self.transition("ARCHIVED", "暂缓", "MA-001"), 0)
+        self.assertEqual(self.transition("ARCHIVED", "暂缓", "MA-002"), 0)
+
+        output = io.StringIO()
+        with mock.patch.object(workflow, "REQUIRED_FILES", set()), contextlib.redirect_stdout(output):
+            result = workflow.print_status()
+        self.assertEqual(result, 0)
+        text = output.getvalue()
+        self.assertIn("Archived: 2", text)
+        self.assertIn("Status: ARCHIVED=2", text)
+        self.assertIn("Archived previous reading status: DEEP_READ=1, SKIMMED=1", text)
+        self.assertIn("TO_READ queue: empty", text)
+
+    def test_status_without_archives_reports_zero_and_no_previous_status(self) -> None:
+        output = io.StringIO()
+        with mock.patch.object(workflow, "REQUIRED_FILES", set()), contextlib.redirect_stdout(output):
+            result = workflow.print_status()
+        self.assertEqual(result, 0)
+        self.assertIn("Status: TO_READ=1", output.getvalue())
+        self.assertIn("Archived: 0", output.getvalue())
+        self.assertIn("Archived previous reading status: none", output.getvalue())
 
 
 if __name__ == "__main__":
