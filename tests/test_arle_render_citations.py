@@ -416,5 +416,98 @@ class OrderingAndUsageTests(RenderCitationsTestCase):
         self.assertEqual(payload["data"], None)
 
 
+class BibtexSafetyTests(RenderCitationsTestCase):
+    def _work_id_for_title(self, title):
+        rows = self.query("SELECT work_id FROM works WHERE title = ?", (title,))
+        self.assertEqual(len(rows), 1)
+        return rows[0][0]
+
+    def test_backslash_and_brace_titles_emit_parseable_bibtex(self):
+        titles = [
+            "Ends with backslash \\",
+            r"Double \\{brace}",
+            "Only } closing brace",
+            "Only { opening brace",
+            r"Mixed \{ and \} and \\",
+            "Percent 100% & hash # underscore _ dollar $ tilde ~ caret ^",
+            "Injection } close, note = {pwned",
+        ]
+        for index, title in enumerate(titles):
+            with self.subTest(title=title):
+                self.seed_external(
+                    {
+                        "title": title,
+                        "year": 2024,
+                        "aliases": [f"arxiv:2401.{70000 + index}"],
+                    }
+                )
+                work_id = self._work_id_for_title(title)
+                _, payload = self.render([work_id], "bibtex")
+                citation = payload["data"]["citations"][0]
+                parsed = parse_bibtex(citation["bibtex"])
+                self.assertEqual(len(parsed), 1)
+                entry = parsed[0]
+                self.assertEqual(entry.key, citation["citekey"])
+                self.assertEqual(
+                    set(entry.fields), {"title", "year", "eprint", "archiveprefix", "url"}
+                )
+                self.assertTrue(entry.fields["title"])
+                self.assertNotIn("note", entry.fields)
+                self.assertNotIn("injected", " ".join(entry.fields.values()))
+
+    def test_alias_derived_fields_cannot_inject_bibtex_fields(self):
+        attacks = [
+            ("doi", "doi:10.1/x}, note = {injected"),
+            ("url", "https://example.invalid/x}, note = {injected"),
+            ("eprint", "arxiv:2401.99999v1}, note = {injected"),
+        ]
+        for index, (field, alias) in enumerate(attacks):
+            with self.subTest(field=field):
+                title = "Alias injection probe " + str(index)
+                self.seed_external({"title": title, "year": 2024, "aliases": [alias]})
+                work_id = self._work_id_for_title(title)
+                _, payload = self.render([work_id], "bibtex")
+                entry = parse_bibtex(payload["data"]["citations"][0]["bibtex"])[0]
+                self.assertEqual(set(entry.fields), {"title", "year"})
+                self.assertNotIn("note", entry.fields)
+                self.assertNotIn("injected", " ".join(entry.fields.values()))
+                self.assertIn(
+                    "citation_metadata_invalid",
+                    [warning["code"] for warning in payload["warnings"]],
+                )
+
+                _, csl_payload = self.render([work_id], "csl-json")
+                csl_item = csl_payload["data"]["csl"][0]
+                self.assertEqual(set(csl_item), {"id", "type", "title", "issued"})
+
+    def test_markdown_source_link_neutralizes_newlines_and_html(self):
+        self.seed_external(
+            {"title": "Markdown safety", "year": 2025, "aliases": ["arxiv:2401.88888"]}
+        )
+        work_id = self._work_id_for_title("Markdown safety")
+        source = self.tmp / "markdown-safety.html"
+        source.write_text(
+            "<html><body><p>Markdown safety paragraph.</p></body></html>",
+            encoding="utf-8",
+        )
+        label = "v1\n[click](javascript:alert(1)) <script>alert(1)</script>"
+        self.invoke_ok(
+            "ingest",
+            "--work-id", work_id,
+            "--input", source,
+            "--source-url", "https://example.invalid/markdown-safety.html",
+            "--version-label", label,
+        )
+        _, payload = self.render([work_id], "csl-json")
+        link = payload["data"]["citations"][0]["source_links"][0]
+        markdown = link["markdown"]
+        self.assertEqual(link["version"], label)
+        self.assertNotIn("\n", markdown)
+        self.assertNotIn("<script>", markdown)
+        self.assertIn("&lt;script&gt;", markdown)
+        self.assertIn("\\[click\\]", markdown)
+        self.assertNotIn("[click](", markdown)
+
+
 if __name__ == "__main__":
     unittest.main()

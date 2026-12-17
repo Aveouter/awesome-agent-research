@@ -85,12 +85,16 @@ python -m arle --db /path/outside/repo/arle.sqlite render-citations \
   它只依赖 T06 稳定 `work_id`（而该 ID 由 canonical alias 经 uuid5 推导），不含标题、年份、作者，
   因此重复调用稳定。不同 Work 之间同一截断 hash 的碰撞未做额外处理（64 bit 截断在实际目录可忽略）。
 - 外部 BibTeX 生成 `@misc{<citekey>, ...}`，字段只来自已存的 Work 字段和 alias：
-  - `title`：`works.title`（折叠空白并转义 BibTeX 特殊字符）；
+  - `title`：`works.title` 折叠空白后逐字符转义（`\`→`\textbackslash{}`，`{`/`}`→`\{`/`\}`，
+    `& % # _ $` 前加反斜杠，`~`/`^`→`\textasciitilde{}`/`\textasciicircum{}`），因此任意标题都
+    能生成可被 `parse_bibtex` 解析的条目，不会闭合字段或注入新字段；
   - `year`：`works.year` 非 null 时写入；
-  - `eprint` / `archivePrefix`：字典序最小的 `arxiv:` alias 的后缀与 `arXiv`；
-  - `doi`：字典序最小的 `doi:` alias 的后缀；
-  - `url`：字典序最小的 `http://` / `https://` alias；没有时由 `arxiv:` 生成
-    `https://arxiv.org/abs/<id>`（保留 alias 中的 `vN`），或由 `doi:` 生成 `https://doi.org/<doi>`。
+  - `eprint` / `archivePrefix`：通过 arXiv 标识语法校验的字典序最小 `arxiv:` alias 后缀与 `arXiv`；
+  - `doi`：通过 DOI 语法校验的字典序最小 `doi:` alias 后缀（`10.NNNN/...`，且不含空白、反斜杠或花括号）；
+  - `url`：通过 `urlsplit` 校验的字典序最小 `http://` / `https://` alias（scheme + netloc，且不含空白、
+    反斜杠或花括号）；没有时由有效的 `arxiv:` 生成 `https://arxiv.org/abs/<id>`（保留 alias 中的 `vN`），
+    或由有效的 `doi:` 生成 `https://doi.org/<doi>`；
+  - 非法 alias 派生值不进入 BibTeX、CSL 或 URL 回退；输出 `citation_metadata_invalid` warning；
   - 不写 schema 没有的 `author`、`journal`、`booktitle`、`publisher` 等字段，也不访问网络补全。
 
 ## 4. CSL-JSON 与缺失 metadata
@@ -114,6 +118,8 @@ python -m arle --db /path/outside/repo/arle.sqlite render-citations \
 每个缺失字段一条 warning，顺序跟随稳定排序后的 citation 与该字段顺序。外部 Work 在 schema 中
 没有作者，所以缺 `author` 时总会 warning；`year` 为 null 时也会 warning；`title` 由 `works` 表保证
 非空。登记 Work 若原始 BibTeX 本身就缺字段，也只 warning 并保留原始条目原样。
+T10/T11 alias 派生的 `doi` / `url` / `eprint` 若未通过语法校验，会省略该字段并输出
+`citation_metadata_invalid` warning，绝不把未经校验的 alias 拼入 BibTeX 字段。
 
 ## 5. JSON / Markdown 来源链接与 version
 
@@ -132,6 +138,8 @@ python -m arle --db /path/outside/repo/arle.sqlite render-citations \
 - 优先取 T10/T11 `document_versions` 中该 Work 的版本，按 `(COALESCE(version_label, ''), version_id)`
   排序；只收录 `source_url` 非空的版本。`version` 是 `version_label`（没有为 `null`），并同时给出
   `version_id`、`kind`（`html` / `text` / `pdf`）和可直接用于 Markdown 的 `markdown` 字段。
+  `markdown` 的 label 折叠空白/换行，HTML 转义 `& < >`，反斜杠转义 `\ [ ] * _ |`；URL destination 用
+  RFC 3986 百分号编码（换行、`<` `>`、括号等），原始 `url` / `version` 字段保持不变。
 - 没有带 URL 的已存版本时，回退到 BibTeX `url`（登记）或由 alias 导出的 URL（外部）；此时 `version`
   / `version_id` / `kind` 均为 `null`，不猜测版本。
 - 没有任何来源 URL 时 `source_links` 为 `[]`。不会改写、拼接或发明 URL；版本信息只来自已存在的
@@ -162,7 +170,8 @@ git diff --check
 `references/library.bib` 与数据库文件 hash）。覆盖：真实导入 30 个 citekey 与原 BibTeX 逐字符一致、
 CSL 30 条可解析并有合法结构、CSL 字段示例、外部 Work 的 hash citekey 与缺 author/year 不捏造、
 v1/v2 alias 与 work_id 合并去重、未知 Work 失败、稳定排序与重复输出逐字节一致、T10/T11 version
-来源链接（含 Markdown 标签）、T06 错误 envelope 与未配置 DB 失败。
+来源链接（含 Markdown 标签）、T06 错误 envelope 与未配置 DB 失败；还覆盖任意标题反斜杠/花括号/特殊字符
+的转义→parse_bibtex 解析、恶意 doi/url/arxiv alias 无法注入 BibTeX 字段、Markdown 换行/HTML 安全。
 
 短期演示（DB 在仓库外；`--repo` 只读）：
 
@@ -179,6 +188,8 @@ python -m arle --db "$tmp/arle.sqlite" render-citations \
 
 - CSL 是标准库的最小 BibTeX → CSL 转换，不是完整 BibTeX/LaTeX/citeproc：不解析 `@string` 宏、
   `crossref` 继承或任意 LaTeX 命令；重音清理只覆盖常见形式。
+- 外部 title 的 `\` / `{}` 使用 LaTeX 语义的转义文本（如 `\textbackslash{}`）；`parse_bibtex` 只解析
+  结构、不做 LaTeX 反解，因此解析出的 `fields["title"]` 保留转义写法而非原始字节。
 - `and others` 不生成 CSL 的 et al 占位参与者；外部 Work 的 `@misc` 不做 venue/journal 推断，
   type 固定为 `document`。
 - 外部 citekey 的 64 bit hash 截断不做冲突探测/消歧；`work_id` 仍可通过 `--work-id` 唯一定位。

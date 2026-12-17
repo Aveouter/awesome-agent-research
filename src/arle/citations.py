@@ -12,6 +12,7 @@ import re
 import sqlite3
 import unicodedata
 from dataclasses import dataclass
+from urllib.parse import quote, urlsplit
 
 from .catalog import canonical_alias
 from .errors import ArleError
@@ -56,6 +57,41 @@ _ACCENTS = {
 _ACCENT_PATTERN = re.compile(r"\\([\"'^~=.uvHtcdb])\s*\{?([A-Za-z])\}?")
 _ESCAPED = {r"\&": "&", r"\%": "%", r"\$": "$", r"\#": "#", r"\_": "_"}
 _YEAR_PATTERN = re.compile(r"(?<!\d)(\d{4})(?!\d)")
+_DOI_VALUE_PATTERN = re.compile(r"10\.\d{4,9}/\S+")
+_ARXIV_VALUE_PATTERN = re.compile(
+    r"(?:\d{4}\.\d{4,5}|[a-z-]+(?:\.[a-z]{2})?/\d{7})(?:v\d+)?(?:\.pdf)?",
+    re.IGNORECASE,
+)
+
+
+def _is_bibtex_atom(value: str) -> bool:
+    """True when a value cannot change BibTeX field structure inside braces."""
+    if not value:
+        return False
+    return not any(
+        character.isspace() or ord(character) < 32 or character in "\\{}"
+        for character in value
+    )
+
+
+def _valid_arxiv_value(value: str) -> bool:
+    return _is_bibtex_atom(value) and _ARXIV_VALUE_PATTERN.fullmatch(value) is not None
+
+
+def _valid_doi_value(value: str) -> bool:
+    return _is_bibtex_atom(value) and _DOI_VALUE_PATTERN.fullmatch(value) is not None
+
+
+def _valid_url_value(value: str) -> bool:
+    if not _is_bibtex_atom(value):
+        return False
+    try:
+        parts = urlsplit(value)
+        parts.hostname
+        parts.port
+    except ValueError:
+        return False
+    return parts.scheme.lower() in {"http", "https"} and bool(parts.netloc)
 
 
 def _latex_to_text(value: str) -> str:
@@ -247,33 +283,71 @@ def external_citekey(work_id: str) -> str:
 
 def _external_fields(
     title: str, year: int | None, aliases: tuple[str, ...]
-) -> dict[str, str]:
-    """Citation metadata derived only from stored Work fields and aliases."""
+) -> tuple[dict[str, str], tuple[str, ...]]:
+    """Citation metadata derived only from stored Work fields and aliases.
+
+    Alias-derived values are emitted only after their syntax is validated: a
+    stored alias must never be able to close a BibTeX field or add a new one.
+    """
     fields: dict[str, str] = {"title": title}
     if year is not None:
         fields["year"] = str(year)
-    arxiv_ids = sorted({alias[6:].strip() for alias in aliases if alias.startswith("arxiv:")} - {""})
-    dois = sorted({alias[4:].strip() for alias in aliases if alias.startswith("doi:")} - {""})
-    urls = sorted(
-        {alias for alias in aliases if alias.startswith(("http://", "https://"))}
+    invalid: set[str] = set()
+
+    arxiv_candidates = sorted(
+        {alias[6:].strip() for alias in aliases if alias.startswith("arxiv:")} - {""}
     )
+    arxiv_ids = [value for value in arxiv_candidates if _valid_arxiv_value(value)]
     if arxiv_ids:
         fields["eprint"] = arxiv_ids[0]
         fields["archiveprefix"] = "arXiv"
+    elif arxiv_candidates:
+        invalid.add("eprint")
+
+    doi_candidates = sorted(
+        {alias[4:].strip() for alias in aliases if alias.startswith("doi:")} - {""}
+    )
+    dois = [value for value in doi_candidates if _valid_doi_value(value)]
     if dois:
         fields["doi"] = dois[0]
+    elif doi_candidates:
+        invalid.add("doi")
+
+    url_candidates = sorted(
+        {alias for alias in aliases if alias.startswith(("http://", "https://"))}
+    )
+    urls = [value for value in url_candidates if _valid_url_value(value)]
     if urls:
         fields["url"] = urls[0]
-    elif arxiv_ids:
-        fields["url"] = "https://arxiv.org/abs/" + arxiv_ids[0]
-    elif dois:
-        fields["url"] = "https://doi.org/" + dois[0]
-    return fields
+    elif url_candidates:
+        invalid.add("url")
+
+    if "url" not in fields:
+        if arxiv_ids:
+            fields["url"] = "https://arxiv.org/abs/" + arxiv_ids[0]
+        elif dois:
+            fields["url"] = "https://doi.org/" + dois[0]
+    return fields, tuple(sorted(invalid))
+
+
+_BIBTEX_TEXT_ESCAPES = {
+    "\\": r"\textbackslash{}",
+    "{": r"\{",
+    "}": r"\}",
+    "&": r"\&",
+    "%": r"\%",
+    "#": r"\#",
+    "_": r"\_",
+    "$": r"\$",
+    "~": r"\textasciitilde{}",
+    "^": r"\textasciicircum{}",
+}
 
 
 def _escape_bibtex_title(value: str) -> str:
+    """Escape every character that could alter the brace-delimited value."""
     text = " ".join(value.split())
-    return re.sub(r"(?<!\\)([{}&%#_$])", r"\\\1", text)
+    return "".join(_BIBTEX_TEXT_ESCAPES.get(character, character) for character in text)
 
 
 def _render_external_bibtex(citekey: str, fields: dict[str, str]) -> str:
@@ -294,6 +368,8 @@ def _render_external_bibtex(citekey: str, fields: dict[str, str]) -> str:
             value = _escape_bibtex_title(value)
         else:
             value = " ".join(value.split())
+            if not _is_bibtex_atom(value):
+                continue
         parts.append(f"  {bib_name} = {{{value}}}")
     return "@misc{" + citekey + ",\n" + ",\n".join(parts) + "\n}"
 
@@ -314,6 +390,7 @@ class _CitationContext:
     origin: str
     entry_type: str
     fields: dict[str, str]
+    invalid_fields: tuple[str, ...]
     bibtex: str | None
 
 
@@ -358,9 +435,10 @@ def _load_context(connection: sqlite3.Connection, work_id: str) -> _CitationCont
             origin="registered",
             entry_type=entry_type,
             fields=fields,
+            invalid_fields=(),
             bibtex=str(citation["bibtex"]),
         )
-    fields = _external_fields(str(work["title"]), work["year"], aliases)
+    fields, invalid_fields = _external_fields(str(work["title"]), work["year"], aliases)
     return _CitationContext(
         work_id=work_id,
         aliases=aliases,
@@ -368,12 +446,15 @@ def _load_context(connection: sqlite3.Connection, work_id: str) -> _CitationCont
         origin="external",
         entry_type="misc",
         fields=fields,
+        invalid_fields=invalid_fields,
         bibtex=None,
     )
 
 
 def _metadata_warnings(
-    work_id: str, fields: dict[str, str]
+    work_id: str,
+    fields: dict[str, str],
+    invalid_fields: tuple[str, ...] = (),
 ) -> list[dict[str, str]]:
     warnings: list[dict[str, str]] = []
     for field in ("title", "author", "year"):
@@ -387,13 +468,42 @@ def _metadata_warnings(
                     ),
                 }
             )
+    for field in invalid_fields:
+        warnings.append(
+            {
+                "code": "citation_metadata_invalid",
+                "message": (
+                    f"Work {work_id}: invalid {field} metadata from an alias; omitted "
+                    "from the citation instead of being emitted unsafely."
+                ),
+            }
+        )
     return warnings
+
+
+_MARKDOWN_TEXT_ESCAPES = {
+    "\\": "\\\\",
+    "*": "\\*",
+    "_": "\\_",
+    "[": "\\[",
+    "]": "\\]",
+    "<": "&lt;",
+    ">": "&gt;",
+    "&": "&amp;",
+    "|": "\\|",
+}
+
+
+def _markdown_escape_text(value: str) -> str:
+    """Make metadata safe as Markdown link text (collapse breaks, escape HTML)."""
+    text = " ".join(value.split())
+    return "".join(_MARKDOWN_TEXT_ESCAPES.get(character, character) for character in text)
 
 
 def _markdown_source_link(url: str, version: str | None) -> str:
     label = url if not version else f"{url} ({version})"
-    escaped_label = label.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
-    destination = url.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+    escaped_label = _markdown_escape_text(label)
+    destination = quote(url, safe=":/?#[]@!$&'*+,;=-._~%")
     return f"[{escaped_label}]({destination})"
 
 
@@ -460,7 +570,9 @@ def render_citations(
     contexts.sort(key=lambda context: (context.citekey, context.work_id))
     warnings: list[dict[str, str]] = []
     for context in contexts:
-        warnings.extend(_metadata_warnings(context.work_id, context.fields))
+        warnings.extend(
+            _metadata_warnings(context.work_id, context.fields, context.invalid_fields)
+        )
     if style == "bibtex":
         citations: list[dict[str, object]] = []
         for context in contexts:
