@@ -15,7 +15,7 @@ python -m arle --db /path/outside/repo/arle.sqlite ingest-pdf \
   [--source-url URL] [--version-label LABEL]
 ```
 
-- `[pdf]` extra 只包含 `PyMuPDF>=1.24,<3`；基础安装仍是纯标准库，未安装 PyMuPDF 时 HTML/文本命令不受影响。
+- `[pdf]` extra 只包含 `PyMuPDF>=1.24.3,<3`（1.24.3 是首个提供顶层 `pymupdf` 模块的版本）；基础安装仍是纯标准库，未安装 PyMuPDF 时 HTML/文本命令不受影响。
 - `ingest-pdf` 是独立 command 模块 `arle.commands.ingest_pdf`，由现有命令发现机制自动注册。
 - 沿用 T06：`--db PATH` 在子命令之前（或 `ARLE_DB`），数据库必须在 Git 工作树之外；所有响应是同一
   JSON envelope，成功退出码 0，失败退出码 1。
@@ -210,6 +210,6 @@ locator 分别指向 page 1 与 page 3 的 bbox；返回的 `passage_id` 可直�
   多栏或复杂版面可能与人工阅读顺序不同；旋转页、RTL、字体映射异常等未实测。
 - 页面状态是解析响应视图，不持久化为独立表；没有 `list-pages` 命令。T11 不新增 migration。
 - 密码 PDF 一律拒绝 `pdf_encrypted`，不提供 `--password`；不尝试空密码以外的授权。
-- 已验证环境为 Windows + Python 3.12 + PyMuPDF 2.0；依赖范围声明 `>=1.24,<3`，没有在 CI 的 Linux 上
-  实际安装所有范围边界。25 MiB/1000 页上限，以及逐页异常/加密路径均有测试；未做大规模真实 PDF 性能测试。
+- 已验证环境为 Windows + Python 3.12 + PyMuPDF 2.0；依赖范围声明 `>=1.24.3,<3`（更早的 1.24.0–1.24.2 只有 `fitz`），
+  没有在 CI 的 Linux 上实际安装所有范围边界。25 MiB/1000 页上限，以及逐页异常/加密路径均有测试；未做大规模真实 PDF 性能测试。
 - 没有额外依赖安装到基础环境，也不改现有 30 篇论文的 ID、状态、笔记或 artifacts。

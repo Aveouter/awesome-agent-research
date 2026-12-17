@@ -624,8 +624,9 @@ class PdfPackagingTests(unittest.TestCase):
             "project"
         ]
         self.assertEqual(project.get("dependencies", []), [])
+        # Top-level `pymupdf` exists only from 1.24.3; 1.24.0–1.24.2 shipped fitz only.
         self.assertEqual(
-            project["optional-dependencies"]["pdf"], ["PyMuPDF>=1.24,<3"]
+            project["optional-dependencies"]["pdf"], ["PyMuPDF>=1.24.3,<3"]
         )
 
     def test_build_backend_metadata_exposes_the_pdf_extra_and_requirement(self):
@@ -638,7 +639,7 @@ class PdfPackagingTests(unittest.TestCase):
         lines = metadata.splitlines()
         self.assertIn("Provides-Extra: pdf", lines)
         self.assertIn(
-            'Requires-Dist: PyMuPDF>=1.24,<3; extra == "pdf"', lines
+            'Requires-Dist: PyMuPDF>=1.24.3,<3; extra == "pdf"', lines
         )
 
 
