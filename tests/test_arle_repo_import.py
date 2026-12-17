@@ -115,12 +115,24 @@ class RepoImportTestCase(unittest.TestCase):
         }
 
     def copy_repo(self) -> Path:
+        """Copy only the tracked repository files into the temp directory.
+
+        Local sandbox leftovers or build caches next to the checkout must never
+        influence the import tests (and are not repository inputs).
+        """
         destination = self.tmp / "repo-copy"
-        shutil.copytree(
-            ROOT,
-            destination,
-            ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc", ".tmp"),
-        )
+        listing = subprocess.run(
+            ["git", "-C", str(ROOT), "ls-files", "-z"],
+            check=True,
+            capture_output=True,
+        ).stdout.decode("utf-8")
+        for relative in listing.split("\0"):
+            if not relative:
+                continue
+            source = ROOT / relative
+            target = destination / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, target)
         return destination
 
 
@@ -225,12 +237,6 @@ class RepoImportAcceptanceTests(RepoImportTestCase):
 
 
 class RepoImportIdempotencyAndSearchTests(RepoImportTestCase):
-    def snapshot_database(self):
-        return {
-            table: sorted(tuple(row) for row in self.query(f"SELECT * FROM {table}"))
-            for table in ("works", "work_aliases", "work_citations", "schema_migrations")
-        }
-
     def test_second_import_is_unchanged_and_adds_no_rows(self):
         first = self.invoke_ok("import-repo", "--repo", ROOT)
         self.assertEqual(first["data"]["registered"], 30)
