@@ -51,10 +51,54 @@ MAX_BODY_BYTES = 1024 * 1024
 # before the 413 response; without it Windows can abort the connection before
 # the client reads the response.  The JSON limit itself is still MAX_BODY_BYTES.
 _MAX_DRAIN_BYTES = 16 * MAX_BODY_BYTES
+_MAX_CONTENT_LENGTH_DIGITS = 20
 
 _NOT_FOUND_CODES = frozenset(
     {"work_not_found", "research_run_not_found", "claim_not_found", "evidence_not_found"}
 )
+# Only these core validation failures are client errors.  Everything else a
+# core function can raise (database_error, migration_error, research_run_corrupt,
+# unknown codes) is a server-side failure and must not be reported as HTTP 400.
+_CLIENT_ERROR_CODES = frozenset(
+    {
+        "invalid_request",
+        "invalid_query",
+        "invalid_limit",
+        "invalid_k",
+        "invalid_work_id",
+        "invalid_section",
+        "invalid_verification_request",
+        "invalid_question",
+        "invalid_max_papers",
+        "invalid_max_calls",
+        "invalid_max_tokens",
+        "invalid_max_seconds",
+        "invalid_timeout",
+    }
+)
+
+
+def _parse_content_length(value: str) -> int:
+    """Parse one Content-Length without non-ASCII digits or huge int strings."""
+    text = value.strip()
+    if (
+        not text
+        or len(text) > _MAX_CONTENT_LENGTH_DIGITS
+        or not text.isascii()
+        or not text.isdecimal()
+    ):
+        raise HttpError(
+            400,
+            "invalid_content_length",
+            "Content-Length must be an ASCII decimal integer with at most %d digits."
+            % _MAX_CONTENT_LENGTH_DIGITS,
+        )
+    try:
+        return int(text, 10)
+    except (ValueError, OverflowError):
+        raise HttpError(
+            400, "invalid_content_length", "Content-Length is not a valid integer."
+        ) from None
 
 
 class HttpError(Exception):
@@ -230,8 +274,15 @@ def _responses(success_data: str, *, not_found: bool = False) -> dict:
             "T06 error envelope: invalid JSON, unknown field, invalid argument "
             "or unsupported query string."
         ),
+        "403": _error_response(
+            "T06 error envelope invalid_host: the Host header must name the "
+            "actual loopback authority (including the server port)."
+        ),
         "405": _error_response("Method not allowed for this route; see the Allow header."),
-        "500": _error_response("T06 error envelope: database_error or internal_error."),
+        "500": _error_response(
+            "T06 error envelope: server-side database_error, migration_error, "
+            "research_run_corrupt or internal_error."
+        ),
     }
     if not_found:
         responses["404"] = _error_response(
@@ -494,7 +545,9 @@ def _make_openapi() -> dict:
         ),
         "CheckRecord": _object(
             {
-                "evidence_id": {"type": "string"},
+                # T15 claim-level checks (e.g. numeric grounding) really carry
+                # evidence_id: null.  It is still a required key for all checks.
+                "evidence_id": {"type": ["string", "null"]},
                 "check": {"type": "string"},
                 "ok": {"type": "boolean"},
                 "code": {"type": "string"},
@@ -652,11 +705,19 @@ def _make_openapi() -> dict:
                 "responses": _responses(data_schema, not_found=not_found),
             }
         }
-    # 413 is common to all JSON request bodies.
+    # These statuses are common to all JSON request bodies.
     for path in post_descriptions:
-        paths[path]["post"]["responses"]["413"] = _error_response(
+        responses = paths[path]["post"]["responses"]
+        responses["411"] = _error_response(
+            "T06 error envelope length_required: POST requires Content-Length."
+        )
+        responses["413"] = _error_response(
             "T06 error envelope payload_too_large: the JSON body exceeds %d bytes."
             % MAX_BODY_BYTES
+        )
+        responses["415"] = _error_response(
+            "T06 error envelope unsupported_media_type: POST requires exactly one "
+            "Content-Type: application/json header."
         )
 
     paths["/runs/{id}"] = {
@@ -683,11 +744,16 @@ def _make_openapi() -> dict:
                 "400": _error_response(
                     "T06 error envelope invalid_request: query strings and path-encoded separators are not supported."
                 ),
+                "403": _error_response(
+                    "T06 error envelope invalid_host: Host must name the actual loopback authority."
+                ),
                 "404": _error_response(
                     "T06 error envelope: not_found for a non-matching route, or research_run_not_found for an unknown run_id."
                 ),
                 "405": _error_response("Method not allowed; see Allow."),
-                "500": _error_response("T06 error envelope: database_error or internal_error."),
+                "500": _error_response(
+                    "T06 error envelope: database_error, research_run_corrupt, migration_error or internal_error."
+                ),
             },
         }
     }
@@ -709,6 +775,9 @@ def _make_openapi() -> dict:
                     },
                 },
                 "400": _error_response("T06 error envelope invalid_request: query strings are not supported."),
+                "403": _error_response(
+                    "T06 error envelope invalid_host: Host must name the actual loopback authority."
+                ),
                 "405": _error_response("Method not allowed; see Allow."),
                 "500": _error_response("T06 error envelope: internal_error."),
             },
@@ -723,11 +792,16 @@ def _make_openapi() -> dict:
                 "Versioned local API for the ARLE catalog, passage retrieval, claim "
                 "verification and research evidence packages. All ordinary endpoints "
                 "return the T06 envelope. The default bind is 127.0.0.1; non-loopback "
-                "binding requires an explicit opt-in and there is no authentication or TLS."
+                "binding requires an explicit opt-in and there is no authentication or TLS. "
+                "A loopback server requires a loopback Host authority with the actual port, "
+                "POST requires Content-Type: application/json, and absolute-form request "
+                "targets, query strings and fragments are rejected."
             ),
         },
         "x-arle-api-version": API_VERSION,
         "x-arle-default-host": DEFAULT_HOST,
+        "x-arle-required-post-content-type": "application/json",
+        "x-arle-loopback-host-names": ["localhost", "127.0.0.0/8", "::1"],
         "x-arle-max-body-bytes": MAX_BODY_BYTES,
         "x-arle-synchronous-research": True,
         "paths": paths,
@@ -841,13 +915,14 @@ class ArleRequestHandler(BaseHTTPRequestHandler):
             return
         self._body_consumed = True
         headers = getattr(self, "headers", None)
-        length_header = headers.get("Content-Length") if headers is not None else None
-        if length_header is None:
+        values = headers.get_all("Content-Length") if headers is not None else None
+        if not values or len(values) != 1:
             return
-        text = length_header.strip()
-        if not text.isdigit():
+        try:
+            length = _parse_content_length(values[0])
+        except HttpError:
             return
-        remaining = min(int(text), _MAX_DRAIN_BYTES)
+        remaining = min(length, _MAX_DRAIN_BYTES)
         try:
             while remaining > 0:
                 chunk = self.rfile.read(min(65536, remaining))
@@ -858,23 +933,92 @@ class ArleRequestHandler(BaseHTTPRequestHandler):
             pass
 
     # -- request helpers --------------------------------------------------
+    def _validate_loopback_host_header(self) -> None:
+        """Require one Host authority naming loopback and the bound port."""
+        values = self.headers.get_all("Host") or []
+        if len(values) != 1:
+            raise HttpError(403, "invalid_host", "Exactly one Host header is required.")
+        raw = values[0].strip()
+        if not raw:
+            raise HttpError(403, "invalid_host", "Host header must not be empty.")
+        try:
+            authority = urlsplit("//" + raw)
+            hostname = authority.hostname
+            port = authority.port
+        except ValueError:
+            raise HttpError(403, "invalid_host", "Host header is not a valid authority.") from None
+        if (
+            authority.username is not None
+            or authority.password is not None
+            or authority.path
+            or authority.query
+            or authority.fragment
+            or hostname is None
+        ):
+            raise HttpError(403, "invalid_host", "Host header is not a valid authority.")
+        if port is None:
+            port = 80
+        actual_port = int(self.server.server_address[1])
+        if port != actual_port:
+            raise HttpError(
+                403,
+                "invalid_host",
+                "Host header port must equal the actual server port %d." % actual_port,
+            )
+        if hostname.lower() == "localhost":
+            return
+        try:
+            address = ipaddress.ip_address(hostname)
+        except ValueError:
+            raise HttpError(
+                403,
+                "invalid_host",
+                "Host must be localhost or a loopback IP literal on the actual port.",
+            ) from None
+        if not address.is_loopback:
+            raise HttpError(
+                403,
+                "invalid_host",
+                "Host must be localhost or a loopback IP literal on the actual port.",
+            )
+
+    def _require_json_content_type(self) -> None:
+        values = self.headers.get_all("Content-Type") or []
+        if len(values) != 1:
+            raise HttpError(
+                415,
+                "unsupported_media_type",
+                "POST requests require exactly one Content-Type: application/json header.",
+            )
+        media_type = values[0].split(";", 1)[0].strip().lower()
+        if media_type != "application/json":
+            raise HttpError(
+                415,
+                "unsupported_media_type",
+                "POST requests require Content-Type: application/json.",
+            )
+
     def _read_json_object(self) -> dict:
-        length_header = self.headers.get("Content-Length")
-        if length_header is None:
+        self._require_json_content_type()
+        transfer_encoding = self.headers.get("Transfer-Encoding")
+        if transfer_encoding and transfer_encoding.strip().lower() != "identity":
+            raise HttpError(400, "invalid_request", "Transfer-Encoding is not supported; send Content-Length.")
+        length_values = self.headers.get_all("Content-Length") or []
+        if not length_values:
             raise HttpError(411, "length_required", "A Content-Length header is required for POST bodies.")
-        raw_length = length_header.strip()
-        if not raw_length.isdigit():
-            raise HttpError(400, "invalid_content_length", "Content-Length must be a non-negative integer.")
-        length = int(raw_length)
+        if len(length_values) != 1:
+            raise HttpError(
+                400,
+                "invalid_content_length",
+                "Exactly one Content-Length header is required.",
+            )
+        length = _parse_content_length(length_values[0])
         if length > MAX_BODY_BYTES:
             raise HttpError(
                 413,
                 "payload_too_large",
                 "JSON request body must not exceed %d bytes." % MAX_BODY_BYTES,
             )
-        transfer_encoding = self.headers.get("Transfer-Encoding")
-        if transfer_encoding and transfer_encoding.strip().lower() != "identity":
-            raise HttpError(400, "invalid_request", "Transfer-Encoding is not supported; send Content-Length.")
         raw = self.rfile.read(length)
         self._body_consumed = True
         if len(raw) != length:
@@ -884,12 +1028,30 @@ class ArleRequestHandler(BaseHTTPRequestHandler):
     def _handle(self, method: str) -> None:
         self._body_consumed = False
         try:
-            parsed = urlsplit(self.path)
-            if parsed.query:
+            if _is_loopback_host(str(self.server.server_address[0])):
+                self._validate_loopback_host_header()
+            target = self.path
+            request_parts = self.requestline.split()
+            if (
+                not target.startswith("/")
+                or target.startswith("//")
+                or (len(request_parts) >= 2 and request_parts[1].startswith("//"))
+            ):
                 raise HttpError(
                     400,
                     "invalid_request",
-                    "Query string parameters are not supported; send a JSON body or a path id.",
+                    "Absolute-form and protocol-relative request targets are not supported.",
+                )
+            if "?" in target or "#" in target:
+                raise HttpError(
+                    400,
+                    "invalid_request",
+                    "Query strings and fragments are not supported; send a JSON body or a path id.",
+                )
+            parsed = urlsplit(target)
+            if parsed.scheme or parsed.netloc:
+                raise HttpError(
+                    400, "invalid_request", "Absolute-form request targets are not supported."
                 )
             route = self._match_route(parsed.path)
             if route is None:
@@ -930,7 +1092,14 @@ class ArleRequestHandler(BaseHTTPRequestHandler):
             self._send_error_envelope(exc.status, exc.code, exc.message, headers=exc.headers)
         except ArleError as exc:
             self._drain_unread_body()
-            status = 404 if exc.code in _NOT_FOUND_CODES else 400
+            if exc.code in _NOT_FOUND_CODES:
+                status = 404
+            elif exc.code in _CLIENT_ERROR_CODES:
+                status = 400
+            else:
+                # database_error, migration_error, research_run_corrupt and
+                # unknown core failures are server-side errors, never a 400.
+                status = 500
             self._send_error_envelope(status, exc.code, exc.message)
         except sqlite3.Error as exc:
             self._drain_unread_body()
