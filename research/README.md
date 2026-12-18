@@ -12,6 +12,7 @@
 - [方向总图](direction-map.md) — 五个方向的分工与新增方向接入。
 - [研究想法分级](idea-backlog.md)
 - [IDEA-003 Skill-guided HACE](idea-003-skill-hace-few-shot-generalization.md)
+- [HACE 领域调研（2026-12-18）](../reports/2026-12-18-hace-field-survey.md)：HACE 原文机制与证据边界、同领域最新方法、问题清单及对 IDEA-003 的启示。
 
 ## 方向雷达更新约定
 
