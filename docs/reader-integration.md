@@ -151,4 +151,6 @@ git diff --check
 3. **R00-06**：EasyRead 阅读界面与 PDF.js 原版界面的问题→证据对照未做。
 4. 触发阻断的直接原因：在 DSH Windows 受限令牌下启动 Chromium/Edge 时，内部 IPC 无法建立（`Access is denied` 的 mojo 错误）；完全权限重试的审批在时限内没有返回；随后用户要求不使用 computer use，不能再用桌面窗口补测。
 
+补充重试（2026-12-24 18:20–18:45 CST）：在受限令牌下又试了 Playwright 的 Chrome Headless Shell 161.0.8219.4（含 `--single-process --no-zygote`）与 Playwright Firefox 162.0.1（直接 CLI 和 geckodriver/Selenium）；Chrome Headless Shell 仍在 `mojo\public\cpp\platform\platform_channel.cc` 报 `Access is denied`，Firefox 未初始化 profile/未返回 WebDriver 会话。另一次完全权限请求等待 600 s 也未返回。浏览器基准仍缺，未解锁 #74。
+
 **下一步（未解锁之前不要做）**：在有可用浏览器的普通 Windows 用户环境中重跑 PDF.js 基准（先把 `#page=1` 纳入就绪条件，避免复用上次页码），补齐 R00-04/R00-06；再根据结果重审三个开关，任何一项确实通过也仍只能在 #74 合并后由 #75 的后端适配器接入。
